@@ -1065,13 +1065,26 @@ class PipelineStore:
         payout: float,
         legs: list[dict[str, Any]] | None = None,
         provenance: str | None = None,
+        overwrite: bool = False,
     ) -> bool:
         settled_at = _utc_now()
         with self._lock, self._connect() as connection:
-            row = connection.execute(
-                "SELECT stake, payload_json FROM paper_entries WHERE id = ? AND status = 'open'",
-                (entry_id,),
-            ).fetchone()
+            if overwrite:
+                row = connection.execute(
+                    """
+                    SELECT stake, payload_json FROM paper_entries
+                    WHERE id = ? AND (
+                        status = 'open'
+                        OR (status = 'settled' AND result = 'void')
+                    )
+                    """,
+                    (entry_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT stake, payload_json FROM paper_entries WHERE id = ? AND status = 'open'",
+                    (entry_id,),
+                ).fetchone()
             if row is None:
                 return False
             payload = json.loads(row["payload_json"])

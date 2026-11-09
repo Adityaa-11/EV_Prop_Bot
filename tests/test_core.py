@@ -1,21 +1,27 @@
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from automation import PaperPolicy, build_paper_entries, compute_paper_capacity, void_stale_open_entries
 from api import (
+    BoardRelayIngest,
     DataCache,
     Prop,
+    _normalize_relay_props,
     _parse_prizepicks_board,
+    _parse_underdog_board,
     _paper_version_for_created_at,
     _prizepicks_payload_blocked,
+    _relay_props_for_sport,
     build_consensus,
     calculate_entry_ev,
     canonical_market_key,
     fetch_dfs_props_from_odds_api,
     fetch_prizepicks,
+    ingest_board_relay,
 )
 from storage import PipelineStore
 
@@ -535,6 +541,33 @@ class SettlementTests(unittest.TestCase):
         actions = void_stale_open_entries(entries, now=now, stale_hours=12)
         self.assertEqual(actions, [])
 
+    def test_split_slate_void_waits_for_last_leg(self):
+        now = datetime(2026, 10, 3, 18, tzinfo=timezone.utc)
+        entries = [
+            {
+                "id": "paper-split",
+                "status": "open",
+                "sport": "NFL",
+                "stake": 10,
+                "lock_time": "2026-10-02T00:15:00+00:00",
+                "legs": [
+                    {
+                        "player_name": "Deshaun Watson",
+                        "game_time": "2026-10-02T00:15:00+00:00",
+                    },
+                    {
+                        "player_name": "Jalen Hurts",
+                        "game_time": "2026-10-04T17:00:00+00:00",
+                    },
+                ],
+            }
+        ]
+        self.assertEqual(void_stale_open_entries(entries, now=now, stale_hours=12), [])
+        later = datetime(2026, 10, 6, 12, tzinfo=timezone.utc)
+        actions = void_stale_open_entries(entries, now=later, stale_hours=12)
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["provenance"], "settlement_timeout")
+
     def test_stale_void_frees_capacity_for_new_entries(self):
         now = datetime(2026, 7, 14, 12, tzinfo=timezone.utc)
         lock_time = (now - timedelta(hours=24)).isoformat()
@@ -579,6 +612,44 @@ class SettlementTests(unittest.TestCase):
                 now=now,
             )
             self.assertEqual(len(result["entries"]), 1)
+
+    def test_timeout_void_can_be_overwritten_with_boxscore(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = PipelineStore(str(Path(directory) / "test.db"))
+            store.create_paper_entry(
+                {
+                    "id": "paper-regrade",
+                    "fingerprint": "fp-regrade",
+                    "platform": "dabble",
+                    "sport": "NFL",
+                    "tier": "excellent",
+                    "stake": 10,
+                    "expected_roi": 12,
+                    "potential_payout": 30,
+                    "lock_time": "2026-10-02T00:15:00+00:00",
+                    "created_at": "2026-10-01T00:41:13+00:00",
+                    "legs": [],
+                }
+            )
+            store.apply_settlement(
+                "paper-regrade",
+                result="void",
+                payout=10,
+                provenance="no_settlement_provider",
+            )
+            self.assertTrue(
+                store.apply_settlement(
+                    "paper-regrade",
+                    result="win",
+                    payout=30,
+                    provenance="espn_boxscore",
+                    overwrite=True,
+                )
+            )
+            entry = store.list_paper_entries(1)[0]
+            self.assertEqual(entry["result"], "win")
+            self.assertEqual(entry["profit"], 20.0)
+            self.assertEqual(entry["settlement_provenance"], "espn_boxscore")
 
 
 class ExecutionQueueTests(unittest.TestCase):
@@ -1089,6 +1160,97 @@ class PrizePicksDirectFeedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(props[0].player_name, "Fallback Player")
 
 
+class BoardRelayTests(unittest.TestCase):
+    def test_normalize_drops_non_pp_ud(self):
+        props = _normalize_relay_props(
+            [
+                {
+                    "id": "pp_1",
+                    "player_name": "PP Player",
+                    "team": "ATL",
+                    "sport": "NFL",
+                    "stat_type": "Pass Yards",
+                    "platform": "prizepicks",
+                    "line": 250.5,
+                },
+                {
+                    "id": "db_1",
+                    "player_name": "Dabble Player",
+                    "team": "ATL",
+                    "sport": "NFL",
+                    "stat_type": "Pass Yards",
+                    "platform": "dabble",
+                    "line": 250.5,
+                },
+            ],
+            "nfl",
+        )
+        self.assertEqual(len(props), 1)
+        self.assertEqual(props[0].platform, "prizepicks")
+        self.assertTrue(props[0].market_key)
+
+    def test_parse_underdog_board_filters_sport(self):
+        payload = {
+            "games": [
+                {
+                    "id": "g1",
+                    "sport_id": "NFL",
+                    "title": "ATL @ CAR",
+                    "scheduled_at": "2026-11-09T18:00:00Z",
+                }
+            ],
+            "appearances": [{"id": "a1", "match_id": "g1", "player_id": "p1"}],
+            "players": [{"id": "p1", "first_name": "Kirk", "last_name": "Cousins"}],
+            "over_under_lines": [
+                {
+                    "id": "l1",
+                    "stat_value": 225.5,
+                    "over_under": {
+                        "appearance_stat": {
+                            "appearance_id": "a1",
+                            "display_stat": "Passing Yards",
+                        }
+                    },
+                    "options": [
+                        {"choice": "higher", "payout_multiplier": 1.0, "american_price": -110},
+                        {"choice": "lower", "payout_multiplier": 1.0, "american_price": -110},
+                    ],
+                }
+            ],
+        }
+        nfl = _parse_underdog_board(payload, "nfl")
+        mlb = _parse_underdog_board(payload, "mlb")
+        self.assertEqual(len(nfl), 1)
+        self.assertEqual(nfl[0].player_name, "Kirk Cousins")
+        self.assertEqual(nfl[0].platform, "underdog")
+        self.assertEqual(mlb, [])
+
+    def test_ingest_roundtrip_uses_relay(self):
+        result = ingest_board_relay(
+            BoardRelayIngest(
+                sport="nfl",
+                source="unit-test",
+                props=[
+                    {
+                        "id": "pp_relay_unit",
+                        "player_name": "Relay QB",
+                        "team": "ATL",
+                        "sport": "NFL",
+                        "stat_type": "Pass Yards",
+                        "platform": "prizepicks",
+                        "line": 249.5,
+                    }
+                ],
+            )
+        )
+        self.assertTrue(result["success"])
+        self.assertEqual(result["prizepicks"], 1)
+        self.assertEqual(result["underdog"], 0)
+        props, captured = _relay_props_for_sport("nfl")
+        self.assertTrue(captured)
+        self.assertTrue(any(prop.id == "pp_relay_unit" for prop in props))
+
+
 class TennisBothOversTests(unittest.TestCase):
     """Unit tests for the tennis both-overs games-won correlation lane."""
 
@@ -1266,6 +1428,66 @@ class TennisBothOversTests(unittest.TestCase):
         )
         self.assertEqual(len(result["entries"]), 1)
         self.assertEqual(result["entries"][0]["platform"], "underdog")
+
+
+class OddsAPIQuotaTests(unittest.IsolatedAsyncioTestCase):
+    def _manager(self, *keys, reprobe_seconds=3600):
+        from api import OddsAPIKeyManager
+
+        mgr = OddsAPIKeyManager.__new__(OddsAPIKeyManager)
+        mgr.keys = list(keys)
+        mgr.current_index = 0
+        mgr.key_usage = {}
+        mgr.disabled_indices = set()
+        mgr._last_reprobe_at = 0.0
+        mgr.reprobe_seconds = reprobe_seconds
+        return mgr
+
+    def test_exhausted_keys_do_not_reprobe_immediately(self):
+        mgr = self._manager("aaa11111", "bbb22222")
+        mgr.disabled_indices = {0, 1}
+        mgr._last_reprobe_at = time.monotonic()
+        self.assertTrue(mgr.quota_exhausted())
+        self.assertFalse(mgr.rotate_key())
+        self.assertEqual(mgr.disabled_indices, {0, 1})
+
+    def test_reprobe_after_cooldown_clears_disabled(self):
+        mgr = self._manager("aaa11111", "bbb22222", reprobe_seconds=0)
+        mgr.disabled_indices = {0, 1}
+        mgr._last_reprobe_at = 0.0
+        self.assertTrue(mgr.rotate_key())
+        self.assertEqual(mgr.disabled_indices, set())
+
+    def test_remaining_quota_re_enables_key(self):
+        mgr = self._manager("aaa11111", "bbb22222")
+        mgr.disabled_indices = {0}
+        mgr.update_usage(400, 100)
+        self.assertNotIn(0, mgr.disabled_indices)
+        self.assertFalse(mgr.quota_exhausted())
+
+    async def test_sharp_odds_uses_single_us_region(self):
+        from api import fetch_sharp_odds, SHARP_ODDS_REGIONS
+
+        self.assertEqual(SHARP_ODDS_REGIONS, "us")
+        seen = {}
+
+        async def fake_get(_session, url, params=None, timeout=20):
+            seen["params"] = params or {}
+            return 200, {
+                "id": "event-1",
+                "commence_time": "2026-10-14T23:00:00Z",
+                "home_team": "Home",
+                "away_team": "Away",
+                "bookmakers": [],
+            }
+
+        with (
+            patch("api.get_odds_api_key", return_value="test-key"),
+            patch("api._odds_api_get", new=AsyncMock(side_effect=fake_get)),
+        ):
+            await fetch_sharp_odds(object(), "mlb", "batter_hits", event_ids={"event-1"})
+
+        self.assertEqual(seen["params"]["regions"], "us")
 
 
 if __name__ == "__main__":

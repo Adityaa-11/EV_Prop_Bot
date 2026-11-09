@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Any, Optional
 import aiohttp
 import asyncio
@@ -46,6 +46,7 @@ from automation import (
     settle_open_entries,
     should_send_alert,
     void_stale_open_entries,
+    TIMEOUT_VOID_PROVENANCES,
 )
 
 load_dotenv()
@@ -147,16 +148,21 @@ LIVE_ENTRY_POLICY = PaperPolicy(
     strong_roi=float(os.getenv("LIVE_STRONG_ROI", "5")),
     max_entries_per_player=int(os.getenv("LIVE_MAX_ENTRIES_PER_PLAYER", "1")),
 )
-PAPER_DAILY_SCAN_CAP = int(os.getenv("PAPER_DAILY_SCAN_CAP", "100"))
+# Free Odds API keys are 500 credits/month. Cost is markets × regions per
+# event. 100 scans/day × 12 events × 6 markets × 3 regions dumps 8 keys in
+# a couple of days after the monthly reset. Keep these tight.
+PAPER_DAILY_SCAN_CAP = int(os.getenv("PAPER_DAILY_SCAN_CAP", "8"))
 # Keep headroom so far-out NFL/CFB scans cannot exhaust the whole day.
-PAPER_NEAR_LOCK_SCAN_RESERVE = int(os.getenv("PAPER_NEAR_LOCK_SCAN_RESERVE", "20"))
-PAPER_SPORT_DAILY_SCAN_CAP = int(os.getenv("PAPER_SPORT_DAILY_SCAN_CAP", "40"))
+PAPER_NEAR_LOCK_SCAN_RESERVE = int(os.getenv("PAPER_NEAR_LOCK_SCAN_RESERVE", "2"))
+PAPER_SPORT_DAILY_SCAN_CAP = int(os.getenv("PAPER_SPORT_DAILY_SCAN_CAP", "3"))
 # One-shot boot reset token. Change this to force another budget clear on deploy.
 PAPER_SCAN_BUDGET_RESET_TOKEN = os.getenv(
     "PAPER_SCAN_BUDGET_RESET_TOKEN",
     "v32-577-dabble-android-20261006",
 )
 PAPER_DRY_SPELL_HOURS = float(os.getenv("PAPER_DRY_SPELL_HOURS", "36"))
+# PrizePicks/Underdog boards posted from a Georgia machine. Railway IPs are blocked.
+BOARD_RELAY_MAX_AGE_MINUTES = int(os.getenv("BOARD_RELAY_MAX_AGE_MINUTES", "20"))
 # How far ahead the scheduler may spend Odds API quota. Align with near-lock
 # capacity so Sunday NFL / Saturday CFB can be scanned before the final 6h.
 PAPER_SCAN_HORIZON_HOURS = float(
@@ -262,6 +268,8 @@ class OddsAPIKeyManager:
         self.current_index = 0
         self.key_usage = {}  # Track usage per key
         self.disabled_indices: set[int] = set()
+        self._last_reprobe_at = 0.0
+        self.reprobe_seconds = int(os.getenv("ODDS_API_REPROBE_SECONDS", "3600"))
         
         # Load keys from environment
         # Supports: ODDS_API_KEY, ODDS_API_KEY_1, ODDS_API_KEY_2, etc.
@@ -292,11 +300,15 @@ class OddsAPIKeyManager:
             return False
         
         old_index = self.current_index
-        # If every key was marked exhausted, clear and retry. Monthly quotas reset
-        # and a sticky disabled set otherwise permanently kills auto-rotation.
+        # Monthly quotas reset, but re-probing every request hammers all 8 keys
+        # and burns a freshly-reset key in one scan. Re-probe at most hourly.
         if len(self.disabled_indices) >= len(self.keys):
+            now = time.monotonic()
+            if now - self._last_reprobe_at < self.reprobe_seconds:
+                return False
             print("[API Keys] All keys were marked exhausted; clearing disabled set to re-probe")
             self.disabled_indices.clear()
+            self._last_reprobe_at = now
 
         for offset in range(1, len(self.keys) + 1):
             candidate = (old_index + offset) % len(self.keys)
@@ -306,6 +318,19 @@ class OddsAPIKeyManager:
                 return self.current_index != old_index
         
         return False
+
+    def quota_exhausted(self) -> bool:
+        """True when every loaded key is known empty and re-probe is not due."""
+        if not self.keys:
+            return True
+        if len(self.disabled_indices) >= len(self.keys):
+            return True
+        preview = (self.current_key or "")[:8]
+        remaining = self.key_usage.get(preview, {}).get("remaining")
+        if remaining is None or remaining > 0:
+            return False
+        enabled = [i for i in range(len(self.keys)) if i not in self.disabled_indices]
+        return not enabled or enabled == [self.current_index]
     
     def update_usage(self, remaining: int, used: int):
         """Update usage tracking for current key."""
@@ -315,8 +340,10 @@ class OddsAPIKeyManager:
                 "used": used,
             }
             
-            # Auto-rotate if depleted or running low (less than 5 requests)
-            if remaining <= 5 and len(self.keys) > 1:
+            if remaining > 5:
+                self.disabled_indices.discard(self.current_index)
+            elif remaining <= 5 and len(self.keys) > 1:
+                # Auto-rotate if depleted or running low (less than 5 requests)
                 self.disabled_indices.add(self.current_index)
                 print(f"[API Keys] Key {self.current_index + 1} running low ({remaining} remaining), rotating...")
                 self.rotate_key()
@@ -341,6 +368,7 @@ class OddsAPIKeyManager:
             "current_key_index": self.current_index + 1,
             "current_key_preview": f"{self.current_key[:8]}..." if self.current_key else None,
             "disabled_keys": sorted(i + 1 for i in self.disabled_indices),
+            "quota_exhausted": self.quota_exhausted(),
             "usage": self.key_usage,
         }
     
@@ -349,6 +377,7 @@ class OddsAPIKeyManager:
         self.keys = []
         self.current_index = 0
         self.disabled_indices = set()
+        self._last_reprobe_at = 0.0
         
         primary_key = os.getenv("ODDS_API_KEY")
         if primary_key:
@@ -752,6 +781,14 @@ class OutcomeUpdate(BaseModel):
     notes: Optional[str] = None
 
 
+class BoardRelayIngest(BaseModel):
+    sport: str
+    source: str = "georgia-mac"
+    props: list[dict[str, Any]] = Field(default_factory=list)
+    prizepicks: Optional[dict[str, Any]] = None
+    underdog: Optional[dict[str, Any]] = None
+
+
 class EntryEVRequest(BaseModel):
     probabilities: list[float]
     payouts: dict[int, float]
@@ -1050,6 +1087,9 @@ async def _odds_api_get(
     timeout: int = 20,
 ) -> tuple[int, Any]:
     """GET The Odds API with quota tracking and bounded key rotation."""
+    if api_key_manager.quota_exhausted():
+        return 429, {"message": "No Odds API key with remaining quota"}
+
     request_params = dict(params or {})
     attempts = max(1, len(api_key_manager.keys))
 
@@ -1326,6 +1366,102 @@ async def fetch_prizepicks(session: aiohttp.ClientSession, sport: str) -> list[P
     return await _odds_api_fallback(source_or_reason or "direct empty")
 
 
+def _parse_underdog_board(data: dict[str, Any], sport: str) -> list[Prop]:
+    """Parse Underdog /v1 over_under_lines JSON into Prop rows."""
+    sport_l = sport.lower()
+    target_sport = UD_SPORTS.get(sport_l)
+    if not target_sport or not isinstance(data, dict):
+        return []
+    prop_sport = sport_l.upper()
+    games = {g["id"]: g for g in data.get("games", []) if isinstance(g, dict) and "id" in g}
+    appearances = {
+        a["id"]: a for a in data.get("appearances", []) if isinstance(a, dict) and "id" in a
+    }
+    players = {p["id"]: p for p in data.get("players", []) if isinstance(p, dict) and "id" in p}
+    print(
+        f"[Underdog] Found {len(games)} games, {len(appearances)} appearances, {len(players)} players"
+    )
+    lines = data.get("over_under_lines", [])
+    print(f"[Underdog] Found {len(lines)} over_under_lines")
+
+    props: list[Prop] = []
+    skipped_incomplete = 0
+    for line in lines:
+        try:
+            ou = line.get("over_under", {})
+            app_stat = ou.get("appearance_stat", {})
+            app_id = app_stat.get("appearance_id")
+            app = appearances.get(app_id, {})
+            match_id = app.get("match_id")
+            game = games.get(match_id, {})
+            game_sport = game.get("sport_id", "")
+            if game_sport != target_sport:
+                continue
+
+            player_id = app.get("player_id")
+            player = players.get(player_id, {})
+            stat_type = (app_stat.get("display_stat") or app_stat.get("stat") or "").strip()
+            stat_value = line.get("stat_value")
+            if stat_value is None or not player:
+                continue
+
+            options_by_choice = {
+                str(option.get("choice") or "").lower(): option
+                for option in (line.get("options") or [])
+            }
+            higher = options_by_choice.get("higher") or options_by_choice.get("over")
+            lower = options_by_choice.get("lower") or options_by_choice.get("under")
+            if not higher or not lower:
+                skipped_incomplete += 1
+                continue
+            try:
+                higher_mult = float(higher.get("payout_multiplier") or 1.0)
+                lower_mult = float(lower.get("payout_multiplier") or 1.0)
+            except (TypeError, ValueError):
+                higher_mult, lower_mult = 1.0, 1.0
+            if higher_mult <= 0:
+                higher_mult = 1.0
+            if lower_mult <= 0:
+                lower_mult = 1.0
+
+            def _american(option: dict[str, Any]) -> int | None:
+                raw = option.get("american_price")
+                if raw is None:
+                    return None
+                try:
+                    return int(float(str(raw).replace("+", "")))
+                except (TypeError, ValueError):
+                    return None
+
+            name = f"{player.get('first_name', '')} {player.get('last_name', '')}".strip()
+            if not name:
+                continue
+
+            game_title = game.get("title", "") or game.get("abbreviated_title", "")
+            team = game_title.split(" @ ")[0] if " @ " in game_title else ""
+            props.append(
+                Prop(
+                    id=f"ud_{line.get('id', '')}",
+                    player_name=name,
+                    team=team,
+                    sport=prop_sport,
+                    stat_type=stat_type,
+                    platform="underdog",
+                    line=float(stat_value),
+                    game_time=game.get("scheduled_at", ""),
+                    over_payout_multiplier=higher_mult,
+                    under_payout_multiplier=lower_mult,
+                    over_american_price=_american(higher),
+                    under_american_price=_american(lower),
+                )
+            )
+        except Exception:
+            continue
+    if skipped_incomplete:
+        print(f"[Underdog] Skipped incomplete option pairs: {skipped_incomplete}")
+    return props
+
+
 async def fetch_underdog(session: aiohttp.ClientSession, sport: str) -> list[Prop]:
     """Fetch Underdog props from their public board API (no Odds API credits).
 
@@ -1378,93 +1514,6 @@ async def fetch_underdog(session: aiohttp.ClientSession, sport: str) -> list[Pro
             )
         return props
 
-    def _parse_board(data: dict[str, Any]) -> list[Prop]:
-        games = {g["id"]: g for g in data.get("games", [])}
-        appearances = {a["id"]: a for a in data.get("appearances", [])}
-        players = {p["id"]: p for p in data.get("players", [])}
-        print(
-            f"[Underdog] Found {len(games)} games, {len(appearances)} appearances, {len(players)} players"
-        )
-        lines = data.get("over_under_lines", [])
-        print(f"[Underdog] Found {len(lines)} over_under_lines")
-
-        props: list[Prop] = []
-        skipped_incomplete = 0
-        for line in lines:
-            try:
-                ou = line.get("over_under", {})
-                app_stat = ou.get("appearance_stat", {})
-                app_id = app_stat.get("appearance_id")
-                app = appearances.get(app_id, {})
-                match_id = app.get("match_id")
-                game = games.get(match_id, {})
-                game_sport = game.get("sport_id", "")
-                if game_sport != target_sport:
-                    continue
-
-                player_id = app.get("player_id")
-                player = players.get(player_id, {})
-                stat_type = (app_stat.get("display_stat") or app_stat.get("stat") or "").strip()
-                stat_value = line.get("stat_value")
-                if stat_value is None or not player:
-                    continue
-
-                options_by_choice = {
-                    str(option.get("choice") or "").lower(): option
-                    for option in (line.get("options") or [])
-                }
-                higher = options_by_choice.get("higher") or options_by_choice.get("over")
-                lower = options_by_choice.get("lower") or options_by_choice.get("under")
-                if not higher or not lower:
-                    skipped_incomplete += 1
-                    continue
-                try:
-                    higher_mult = float(higher.get("payout_multiplier") or 1.0)
-                    lower_mult = float(lower.get("payout_multiplier") or 1.0)
-                except (TypeError, ValueError):
-                    higher_mult, lower_mult = 1.0, 1.0
-                if higher_mult <= 0:
-                    higher_mult = 1.0
-                if lower_mult <= 0:
-                    lower_mult = 1.0
-
-                def _american(option: dict[str, Any]) -> int | None:
-                    raw = option.get("american_price")
-                    if raw is None:
-                        return None
-                    try:
-                        return int(float(str(raw).replace("+", "")))
-                    except (TypeError, ValueError):
-                        return None
-
-                name = f"{player.get('first_name', '')} {player.get('last_name', '')}".strip()
-                if not name:
-                    continue
-
-                game_title = game.get("title", "") or game.get("abbreviated_title", "")
-                team = game_title.split(" @ ")[0] if " @ " in game_title else ""
-                props.append(
-                    Prop(
-                        id=f"ud_{line.get('id', '')}",
-                        player_name=name,
-                        team=team,
-                        sport=prop_sport,
-                        stat_type=stat_type,
-                        platform="underdog",
-                        line=float(stat_value),
-                        game_time=game.get("scheduled_at", ""),
-                        over_payout_multiplier=higher_mult,
-                        under_payout_multiplier=lower_mult,
-                        over_american_price=_american(higher),
-                        under_american_price=_american(lower),
-                    )
-                )
-            except Exception:
-                continue
-        if skipped_incomplete:
-            print(f"[Underdog] Skipped incomplete option pairs: {skipped_incomplete}")
-        return props
-
     last_reason = "no_direct_endpoints"
     try:
         for url in urls:
@@ -1477,7 +1526,7 @@ async def fetch_underdog(session: aiohttp.ClientSession, sport: str) -> list[Pro
                 if not isinstance(data, dict):
                     last_reason = f"invalid payload on {url}"
                     continue
-                props = _parse_board(data)
+                props = _parse_underdog_board(data, sport)
                 if props:
                     print(f"[Underdog] Returning {len(props)} props for {prop_sport} (ud={target_sport})")
                     _record_feed_health(
@@ -1829,6 +1878,149 @@ async def fetch_chalkboard(session: aiohttp.ClientSession, sport: str) -> list[P
     return []
 
 
+def _relay_props_for_sport(sport: str) -> tuple[list[Prop], str | None]:
+    """Return a fresh Georgia-Mac PrizePicks/Underdog snapshot, if one exists."""
+    run = store.latest_run("props_relay", sport.lower())
+    if run is None:
+        return [], None
+    captured_at = datetime.fromisoformat(run["captured_at"])
+    age = (datetime.now(timezone.utc) - captured_at).total_seconds()
+    if age > BOARD_RELAY_MAX_AGE_MINUTES * 60:
+        return [], run["captured_at"]
+    props: list[Prop] = []
+    for payload in run["payload"].get("props", []):
+        try:
+            props.append(Prop(**payload))
+        except Exception:
+            continue
+    return props, run["captured_at"]
+
+
+def _normalize_relay_props(raw_props: list[dict[str, Any]], sport: str) -> list[Prop]:
+    allowed = {"prizepicks", "underdog"}
+    sport_u = sport.upper()
+    props: list[Prop] = []
+    captured_at = datetime.now(timezone.utc).isoformat()
+    for payload in raw_props[:5000]:
+        try:
+            prop = Prop(**payload)
+        except Exception:
+            continue
+        if prop.platform not in allowed:
+            continue
+        if prop.sport.upper() != sport_u:
+            prop.sport = sport_u
+        if not prop.market_key:
+            prop.market_key = market_for_stat(prop.stat_type, prop.sport)
+        if not prop.captured_at:
+            prop.captured_at = captured_at
+        props.append(prop)
+    return props
+
+
+def ingest_board_relay(body: BoardRelayIngest) -> dict[str, Any]:
+    """Store a Georgia-Mac PrizePicks/Underdog snapshot for the next paper scan."""
+    sport = body.sport.strip().lower()
+    allowed = set(PAPER_SPORTS) | set(ODDS_API_SPORTS) | set(MAIN_SPORTS)
+    if sport not in allowed:
+        raise HTTPException(
+            status_code=422,
+            detail=f"sport must be one of {sorted(allowed)}",
+        )
+
+    props: list[Prop] = []
+    if body.prizepicks:
+        props.extend(_parse_prizepicks_board(body.prizepicks, sport))
+    if body.underdog:
+        props.extend(_parse_underdog_board(body.underdog, sport))
+    if body.props:
+        props.extend(_normalize_relay_props(body.props, sport))
+
+    by_id: dict[str, Prop] = {}
+    for prop in props:
+        by_id[prop.id] = prop
+    props = list(by_id.values())
+    captured_at = datetime.now(timezone.utc).isoformat()
+    for prop in props:
+        if not prop.market_key:
+            prop.market_key = market_for_stat(prop.stat_type, prop.sport)
+        if not prop.captured_at:
+            prop.captured_at = captured_at
+
+    metrics = {
+        "prizepicks": sum(1 for prop in props if prop.platform == "prizepicks"),
+        "underdog": sum(1 for prop in props if prop.platform == "underdog"),
+        "count": len(props),
+    }
+    run_id = store.save_run(
+        "props_relay",
+        sport,
+        "ok" if props else "empty",
+        {
+            "source": body.source,
+            "props": [prop.model_dump() for prop in props],
+        },
+        metrics,
+    )
+    store.set_state(
+        "board_relay:heartbeat",
+        {
+            "source": body.source,
+            "sport": sport,
+            "checked_at": captured_at,
+            **metrics,
+        },
+    )
+    for platform in ("prizepicks", "underdog"):
+        count = int(metrics[platform])
+        if not count:
+            continue
+        _record_feed_health(
+            platform,
+            status="ok",
+            source="georgia_relay",
+            count=count,
+            sport=sport.upper(),
+        )
+    return {
+        "success": True,
+        "run_id": run_id,
+        "sport": sport.upper(),
+        "source": body.source,
+        "captured_at": captured_at,
+        **metrics,
+    }
+
+
+async def _fetch_pp_ud_with_relay(
+    session: aiohttp.ClientSession,
+    sport: str,
+) -> list[Prop]:
+    relay, captured_at = _relay_props_for_sport(sport)
+    if relay:
+        counts = {
+            platform: sum(1 for prop in relay if prop.platform == platform)
+            for platform in ("prizepicks", "underdog")
+        }
+        for platform, count in counts.items():
+            if not count:
+                continue
+            _record_feed_health(
+                platform,
+                status="ok",
+                source="georgia_relay",
+                count=count,
+                detail=f"relay_captured_at={captured_at}",
+                sport=sport.upper(),
+            )
+        return relay
+    pp, ud = await asyncio.gather(
+        fetch_prizepicks(session, sport),
+        fetch_underdog(session, sport),
+    )
+    return [*pp, *ud]
+
+
 async def collect_props(
     session: aiohttp.ClientSession,
     sport: str,
@@ -1860,8 +2052,7 @@ async def collect_props(
         for current_sport in sports_to_fetch:
             tasks.extend(
                 [
-                    fetch_prizepicks(session, current_sport),
-                    fetch_underdog(session, current_sport),
+                    _fetch_pp_ud_with_relay(session, current_sport),
                     fetch_dabble(session, current_sport),
                     fetch_betr_picks(session, current_sport),
                     fetch_chalkboard(session, current_sport),
@@ -1922,8 +2113,10 @@ MARKET_PRIORITY_BY_SPORT = {
 
 # Reduce calls to keep EV endpoint responsive, but keep enough room for
 # the high-volume DFS markets (MLB batters + a couple pitcher markets).
-SHARP_EVENT_LIMIT = int(os.getenv("SHARP_EVENT_LIMIT", "12"))
-SHARP_MARKET_LIMIT = int(os.getenv("SHARP_MARKET_LIMIT", "6"))
+# Default regions=us (1 credit). us,us2,eu is 3 credits per event-market.
+SHARP_EVENT_LIMIT = int(os.getenv("SHARP_EVENT_LIMIT", "6"))
+SHARP_MARKET_LIMIT = int(os.getenv("SHARP_MARKET_LIMIT", "3"))
+SHARP_ODDS_REGIONS = os.getenv("SHARP_ODDS_REGIONS", "us").strip() or "us"
 
 async def fetch_sharp_odds(
     session: aiohttp.ClientSession,
@@ -1988,7 +2181,7 @@ async def fetch_sharp_odds(
         async def _fetch_event(event: dict) -> list[dict]:
             odds_url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/events/{event['id']}/odds"
             params = {
-                "regions": "us,us2,eu",  # US + EU to get Pinnacle (sharpest book)
+                "regions": SHARP_ODDS_REGIONS,
                 "markets": market,
                 "oddsFormat": "american",
                 # Request sharp books - Pinnacle is sharpest, then US books
@@ -1996,7 +2189,12 @@ async def fetch_sharp_odds(
             }
 
             async with sem:
+                if api_key_manager.quota_exhausted():
+                    return []
                 status, data = await _odds_api_get(session, odds_url, params)
+            if status in {401, 403, 429}:
+                print(f"[Sharp Odds] Quota exhausted mid-scan ({status}); stopping event fetches")
+                return []
             if status != 200 or not isinstance(data, dict):
                 print(f"[Sharp Odds] Event {event['id']} returned status {status}")
                 return []
@@ -2368,6 +2566,12 @@ async def hermes_scan(
     )
 
 
+@app.post("/api/hermes/boards", dependencies=[Depends(require_hermes_key)])
+async def hermes_ingest_boards(body: BoardRelayIngest):
+    """Accept PrizePicks/Underdog boards fetched from a Georgia residential IP."""
+    return ingest_board_relay(body)
+
+
 @app.post("/api/hermes/outcomes/{candidate_id}", dependencies=[Depends(require_hermes_key)])
 async def hermes_record_outcome(candidate_id: str, update: OutcomeUpdate):
     """Record settlement and closing-line data for the learning loop."""
@@ -2527,6 +2731,33 @@ def _feed_health_snapshot() -> dict[str, Any]:
         platform: store.get_state(f"feed_health:{platform}") or {"status": "unknown"}
         for platform in ("underdog", "prizepicks", "dabble")
     }
+
+
+def _board_relay_snapshot() -> dict[str, Any]:
+    sports = PAPER_SPORTS or ["mlb", "nfl", "ncaaf"]
+    snapshot: dict[str, Any] = {
+        "max_age_minutes": BOARD_RELAY_MAX_AGE_MINUTES,
+        "heartbeat": store.get_state("board_relay:heartbeat"),
+        "sports": {},
+    }
+    now = datetime.now(timezone.utc)
+    for sport in sports:
+        run = store.latest_run("props_relay", sport)
+        if run is None:
+            snapshot["sports"][sport] = {"status": "missing"}
+            continue
+        captured_at = datetime.fromisoformat(run["captured_at"])
+        age = (now - captured_at).total_seconds()
+        metrics = run.get("metrics") or {}
+        snapshot["sports"][sport] = {
+            "status": "fresh" if age <= BOARD_RELAY_MAX_AGE_MINUTES * 60 else "stale",
+            "captured_at": run["captured_at"],
+            "age_seconds": round(age),
+            "prizepicks": metrics.get("prizepicks", 0),
+            "underdog": metrics.get("underdog", 0),
+            "source": (run.get("payload") or {}).get("source"),
+        }
+    return snapshot
 
 
 def _newest_paper_created_at() -> str | None:
@@ -2885,11 +3116,37 @@ async def run_paper_settlement() -> dict[str, Any]:
         ):
             voided += 1
             settled += 1
+
+    regraded = 0
+    timeout_voids = [
+        {**entry, "status": "open"}
+        for entry in store.list_paper_entries(200)
+        if entry.get("status") == "settled"
+        and entry.get("result") == "void"
+        and entry.get("settlement_provenance") in TIMEOUT_VOID_PROVENANCES
+    ]
+    if timeout_voids:
+        async with aiohttp.ClientSession() as session:
+            regrade_actions = await settle_open_entries(session, timeout_voids)
+        for action in regrade_actions:
+            if action.get("status") != "settled" or action.get("result") == "void":
+                continue
+            if store.apply_settlement(
+                action["entry_id"],
+                result=action["result"],
+                payout=action["payout"],
+                legs=action.get("legs"),
+                provenance=action.get("provenance"),
+                overwrite=True,
+            ):
+                regraded += 1
+                settled += 1
     return {
         "settled": settled,
         "voided": voided,
+        "regraded": regraded,
         "pending": pending,
-        "actions": len(void_actions) + len(actions),
+        "actions": len(void_actions) + len(actions) + (len(timeout_voids) if timeout_voids else 0),
     }
 
 
@@ -2903,6 +3160,26 @@ async def run_paper_tick(sport: str) -> dict[str, Any]:
         )
 
     async with refresh_locks[f"paper_tick:{normalized_sport}"]:
+        if api_key_manager.quota_exhausted():
+            latest = {
+                "status": "waiting",
+                "sport": normalized_sport.upper(),
+                "message": "odds_quota_exhausted",
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+                "odds_quota": api_key_manager.get_status(),
+            }
+            store.set_state("paper_latest", latest)
+            await _maybe_ops_alert(
+                "odds_quota_exhausted",
+                "Odds API quota exhausted",
+                (
+                    "All loaded Odds API keys are empty. Paper scans are paused so a "
+                    "freshly-reset key is not burned in one heartbeat. "
+                    f"disabled=`{api_key_manager.get_status().get('disabled_keys')}`"
+                ),
+            )
+            return {**latest, "created_entries": [], "created_count": 0}
+
         async with aiohttp.ClientSession() as session:
             gate = await _paper_slate_gate(session, normalized_sport)
         if not gate["due"]:
@@ -3007,6 +3284,18 @@ async def run_paper_tick(sport: str) -> dict[str, Any]:
                     f"{horizon['far']}/{PAPER_POLICY.max_far_open_entries} far slots used. "
                     "Skipping paid scans to save Odds API quota.",
                 )
+            return {**latest, "created_entries": [], "created_count": 0}
+
+        if api_key_manager.quota_exhausted():
+            latest = {
+                "status": "waiting",
+                "sport": normalized_sport.upper(),
+                "message": "odds_quota_exhausted",
+                "gate": gate,
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+                "odds_quota": api_key_manager.get_status(),
+            }
+            store.set_state("paper_latest", latest)
             return {**latest, "created_entries": [], "created_count": 0}
 
         scan = await hermes_scan(
@@ -3277,6 +3566,7 @@ async def paper_dashboard(limit: int = Query(100, ge=1, le=500)):
         "settlement_backlog": store.settlement_backlog_count(),
         "capacity": _paper_capacity_payload(),
         "feed_health": _feed_health_snapshot(),
+        "board_relay": _board_relay_snapshot(),
         "dry_spell": {
             "last_entry_created_at": _newest_paper_created_at(),
             "threshold_hours": PAPER_DRY_SPELL_HOURS,
@@ -3568,7 +3858,7 @@ async def debug_sharp_odds(
             odds_url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/events/{event['id']}/odds"
             params = {
                 "apiKey": api_key,
-                "regions": "us,us2,eu",
+                "regions": SHARP_ODDS_REGIONS,
                 "markets": market,
                 "oddsFormat": "american",
                 "bookmakers": "pinnacle,draftkings,fanduel,betmgm,bovada",
@@ -3811,6 +4101,7 @@ async def health():
         "status": "ok",
         "odds_api_configured": bool(get_odds_api_key()),
         "api_keys_loaded": api_key_manager.get_status()["total_keys"],
+        "odds_quota_exhausted": api_key_manager.quota_exhausted(),
         "sharp_books": SHARP_BOOKS,
         "admin_api_configured": bool(ADMIN_API_KEY),
         "hermes_api_configured": bool(HERMES_API_KEY),
@@ -3821,6 +4112,7 @@ async def health():
             "scan_cap": PAPER_DAILY_SCAN_CAP,
         },
         "feed_health": _feed_health_snapshot(),
+        "board_relay": _board_relay_snapshot(),
         "dry_spell": {
             "last_entry_created_at": _newest_paper_created_at(),
             "threshold_hours": PAPER_DRY_SPELL_HOURS,
@@ -3954,6 +4246,7 @@ async def get_odds_api_usage():
                         "total_keys": key_status["total_keys"],
                         "current_key": key_status["current_key_index"],
                         "disabled_keys": key_status.get("disabled_keys", []),
+                        "quota_exhausted": key_status.get("quota_exhausted", False),
                     },
                     "message": (
                         None

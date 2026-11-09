@@ -252,7 +252,7 @@ def void_stale_open_entries(
     for entry in entries:
         if entry.get("status") != "open":
             continue
-        lock_time = _parse_utc(entry.get("lock_time"))
+        lock_time = _last_actionable_time(entry)
         if lock_time is None:
             continue
 
@@ -449,6 +449,27 @@ def _within_lock_window(lock_time: datetime, commence: datetime | None) -> bool:
     return lock_time - timedelta(hours=3) <= commence <= lock_time + timedelta(hours=16)
 
 
+def _leg_anchor_time(leg: dict[str, Any], entry: dict[str, Any]) -> datetime | None:
+    """Prefer the leg's own game time so split slates are not graded off lock_time."""
+    return _parse_utc(leg.get("game_time")) or _parse_utc(entry.get("lock_time"))
+
+
+def _last_actionable_time(entry: dict[str, Any]) -> datetime | None:
+    """Latest lock/game time on the slip. Void timers must wait for this, not the first leg."""
+    times = [_parse_utc(entry.get("lock_time"))]
+    for leg in entry.get("legs") or []:
+        times.append(_parse_utc(leg.get("game_time")))
+    known = [value for value in times if value is not None]
+    return max(known) if known else None
+
+
+TIMEOUT_VOID_PROVENANCES = {
+    "no_settlement_provider",
+    "mlb_settlement_timeout",
+    "settlement_timeout",
+}
+
+
 def _is_better_match(
     *,
     lock_time: datetime,
@@ -491,33 +512,35 @@ async def settle_mlb_entries(
             continue
         if entry.get("sport", "").upper() != "MLB":
             continue
-        lock_time = _parse_utc(entry.get("lock_time"))
+        last_time = _last_actionable_time(entry)
         delay = SETTLE_DELAY_HOURS["MLB"]
-        if lock_time is None or lock_time > now - timedelta(hours=delay):
+        if last_time is None or last_time > now - timedelta(hours=delay):
             continue
 
         games: list[dict[str, Any]] = []
-        for slate_date in _calendar_dates_for_lock(lock_time):
-            date_key = slate_date.isoformat()
-            if date_key not in schedule_cache:
-                url = (
-                    "https://statsapi.mlb.com/api/v1/schedule"
-                    f"?sportId=1&date={slate_date.strftime('%m/%d/%Y')}&hydrate=linescore"
-                )
-                payload = await _fetch_json(session, url)
-                day_games = []
-                for date_block in (payload or {}).get("dates", []):
-                    day_games.extend(date_block.get("games", []))
-                schedule_cache[date_key] = day_games
-            games.extend(schedule_cache[date_key])
+        seen_dates: set[str] = set()
+        for leg in entry.get("legs") or []:
+            anchor = _leg_anchor_time(leg, entry) or last_time
+            if anchor is None:
+                continue
+            for slate_date in _calendar_dates_for_lock(anchor):
+                date_key = slate_date.isoformat()
+                if date_key in seen_dates:
+                    continue
+                seen_dates.add(date_key)
+                if date_key not in schedule_cache:
+                    url = (
+                        "https://statsapi.mlb.com/api/v1/schedule"
+                        f"?sportId=1&date={slate_date.strftime('%m/%d/%Y')}&hydrate=linescore"
+                    )
+                    payload = await _fetch_json(session, url)
+                    day_games = []
+                    for date_block in (payload or {}).get("dates", []):
+                        day_games.extend(date_block.get("games", []))
+                    schedule_cache[date_key] = day_games
+                games.extend(schedule_cache[date_key])
 
-        final_games = [
-            game
-            for game in games
-            if game.get("status", {}).get("abstractGameState") == "Final"
-            and _within_lock_window(lock_time, _parse_utc(game.get("gameDate")))
-        ]
-        if not final_games:
+        if not games:
             actions.append(
                 {
                     "entry_id": entry["id"],
@@ -535,6 +558,14 @@ async def settle_mlb_entries(
                 unresolved = True
                 leg_results.append({**leg, "result": None, "actual": None, "reason": "unsupported_market"})
                 continue
+
+            anchor = _leg_anchor_time(leg, entry) or last_time
+            final_games = [
+                game
+                for game in games
+                if game.get("status", {}).get("abstractGameState") == "Final"
+                and _within_lock_window(anchor, _parse_utc(game.get("gameDate")))
+            ]
 
             matched_value = None
             matched_game_pk = None
@@ -562,7 +593,7 @@ async def settle_mlb_entries(
                     continue
                 score = NAME_MATCH_MIN
                 if not _is_better_match(
-                    lock_time=lock_time,
+                    lock_time=anchor,
                     commence=commence,
                     name_score=score,
                     best_score=best_score,
@@ -651,24 +682,30 @@ async def settle_espn_entries(
             continue
         sport = str(entry.get("sport", "")).upper()
         league_path = ESPN_LEAGUES.get(sport)
-        lock_time = _parse_utc(entry.get("lock_time"))
+        last_time = _last_actionable_time(entry)
         delay = SETTLE_DELAY_HOURS.get(sport, 3.5)
-        if league_path is None or lock_time is None or lock_time > now - timedelta(hours=delay):
+        if league_path is None or last_time is None or last_time > now - timedelta(hours=delay):
             continue
 
+        slate_dates: list[date] = []
+        seen_dates: set[str] = set()
+        for leg in entry.get("legs") or []:
+            anchor = _leg_anchor_time(leg, entry) or last_time
+            if anchor is None:
+                continue
+            for slate_date in _calendar_dates_for_lock(anchor):
+                key = slate_date.isoformat()
+                if key in seen_dates:
+                    continue
+                seen_dates.add(key)
+                slate_dates.append(slate_date)
         events = await _espn_events_for_dates(
             session,
             league_path,
-            _calendar_dates_for_lock(lock_time),
+            slate_dates,
             scoreboard_cache,
         )
-        slate = [
-            event
-            for event in events
-            if _within_lock_window(lock_time, _game_commence(event))
-        ]
-        final_events = [event for event in slate if _event_is_final(event)]
-        if not final_events:
+        if not events:
             actions.append(
                 {
                     "entry_id": entry["id"],
@@ -682,6 +719,12 @@ async def settle_espn_entries(
         unresolved = False
         for leg in entry.get("legs", []):
             market_key = str(leg.get("market_key") or "")
+            anchor = _leg_anchor_time(leg, entry) or last_time
+            final_events = [
+                event
+                for event in events
+                if _event_is_final(event) and _within_lock_window(anchor, _game_commence(event))
+            ]
             matched_value = None
             matched_event = None
             best_score = 0
@@ -705,7 +748,7 @@ async def settle_espn_entries(
                     market_key,
                 )
                 if value is None or not _is_better_match(
-                    lock_time=lock_time,
+                    lock_time=anchor,
                     commence=commence,
                     name_score=score,
                     best_score=best_score,
