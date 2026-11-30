@@ -14,10 +14,87 @@ APPIUM_SERVER_URL = os.getenv("APPIUM_SERVER_URL", "http://127.0.0.1:4723")
 
 LOGIN_MARKERS = ("log in", "sign in", "create account", "sign up")
 SEARCH_LABELS = ("search", "find player", "search players")
+SEARCH_DESCRIPTIONS = ("Search", "search", "Find player")
 OVER_LABELS = ("More", "Over", "Higher")
 UNDER_LABELS = ("Less", "Under", "Lower")
 SUBMIT_LABELS = ("Place entry", "Submit entry", "Confirm entry", "Place pick", "All-In")
-DISMISS_LABELS = ("Not now", "Skip", "Close", "Got it", "Allow", "While using the app")
+# Safe overlay exits only. Never Invite / Share / Claim / Submit / Deposit.
+DISMISS_LABELS = (
+    "Maybe later",
+    "Not now",
+    "No thanks",
+    "Remind me later",
+    "Skip",
+    "Got it",
+    "I understand",
+    "Close",
+    "Dismiss",
+    "Allow",
+    "While using the app",
+)
+DISMISS_DESCRIPTIONS = ("close", "dismiss")
+OVERLAY_ONLY_DISMISS_LABELS = ("Cancel", "Later", "OK")
+OVERLAY_MARKERS = (
+    "refer a friend",
+    "referral",
+    "invite a friend",
+    "invite friends",
+    "share your code",
+    "share your link",
+    "share invite",
+    "earn a bonus",
+    "turn on notifications",
+    "enable notifications",
+    "rate dabble",
+    "enjoying dabble",
+    "what's new",
+    "whats new",
+    "new in this version",
+    "allow dabble to",
+    "while using the app",
+)
+
+
+def overlay_detected(page_text: str) -> bool:
+    lowered = (page_text or "").lower()
+    return any(marker in lowered for marker in OVERLAY_MARKERS)
+
+
+def build_shadow_entry(props: list[dict[str, Any]], *, stake: float = 1.0) -> dict[str, Any]:
+    """Pick two different Dabble players for a shadow search. Never used to submit."""
+    picked: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for prop in props:
+        if str(prop.get("platform") or "").lower() not in {"", "dabble"}:
+            continue
+        name = str(prop.get("player_name") or "").strip()
+        if not name or name.lower() in seen:
+            continue
+        try:
+            line = float(prop["line"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        seen.add(name.lower())
+        picked.append(prop)
+        if len(picked) == 2:
+            break
+    if len(picked) < 2:
+        raise ValueError("need_two_dabble_players")
+    return {
+        "id": "shadow-dabble-test",
+        "platform": "dabble",
+        "sport": str(picked[0].get("sport") or "nfl"),
+        "stake": stake,
+        "legs": [
+            {
+                "player_name": str(prop["player_name"]).strip(),
+                "stat_type": prop.get("stat_type"),
+                "side": "over",
+                "line": float(prop["line"]),
+            }
+            for prop in picked
+        ],
+    }
 
 
 def player_key(name: str) -> str:

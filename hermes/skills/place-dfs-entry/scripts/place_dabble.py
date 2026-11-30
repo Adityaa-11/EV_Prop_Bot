@@ -27,15 +27,19 @@ from dfs_common import (
 from dabble_android import (
     APPIUM_SERVER_URL,
     DABBLE_PACKAGE,
+    DISMISS_DESCRIPTIONS,
     DISMISS_LABELS,
     LOGIN_MARKERS,
     OVER_LABELS,
+    OVERLAY_ONLY_DISMISS_LABELS,
+    SEARCH_DESCRIPTIONS,
     SEARCH_LABELS,
     SUBMIT_LABELS,
     UNDER_LABELS,
     appium_options,
     dabble_side_label,
     hardware_report,
+    overlay_detected,
 )
 
 
@@ -45,25 +49,51 @@ def screenshot_driver(driver: Any, entry_id: str, suffix: str) -> Path:
     return path
 
 
-def wait_click_text(driver: Any, labels: tuple[str, ...] | list[str], timeout: float = 4.0) -> bool:
+def _escape_ui(value: str) -> str:
+    return (value or "").replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _click_ui_selector(driver: Any, selector: str) -> bool:
     from appium.webdriver.common.appiumby import AppiumBy
 
+    try:
+        el = driver.find_element(AppiumBy.ANDROID_UIAUTOMATOR, selector)
+        el.click()
+        time.sleep(0.5)
+        return True
+    except Exception:
+        return False
+
+
+def _click_label(driver: Any, label: str) -> bool:
+    escaped = _escape_ui(label)
+    selectors = (
+        f'new UiSelector().clickable(true).text("{escaped}")',
+        f'new UiSelector().text("{escaped}")',
+        f'new UiSelector().clickable(true).textContains("{escaped}")',
+        f'new UiSelector().textContains("{escaped}")',
+    )
+    return any(_click_ui_selector(driver, selector) for selector in selectors)
+
+
+def _click_description(driver: Any, description: str) -> bool:
+    escaped = _escape_ui(description)
+    selectors = (
+        f'new UiSelector().clickable(true).descriptionContains("{escaped}")',
+        f'new UiSelector().descriptionContains("{escaped}")',
+    )
+    return any(_click_ui_selector(driver, selector) for selector in selectors)
+
+
+def wait_click_text(driver: Any, labels: tuple[str, ...] | list[str], timeout: float = 4.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         page = _page_text(driver)
         for label in labels:
             if label.lower() not in page.lower() and not _has_text(driver, label):
                 continue
-            try:
-                el = driver.find_element(
-                    AppiumBy.ANDROID_UIAUTOMATOR,
-                    f'new UiSelector().textContains("{label}")',
-                )
-                el.click()
-                time.sleep(0.6)
+            if _click_label(driver, label):
                 return True
-            except Exception:
-                continue
         time.sleep(0.3)
     return False
 
@@ -88,9 +118,37 @@ def _page_text(driver: Any) -> str:
         return ""
 
 
+def _press_back(driver: Any) -> bool:
+    try:
+        driver.back()
+        time.sleep(0.6)
+        return True
+    except Exception:
+        return False
+
+
 def dismiss_noise(driver: Any) -> None:
-    for _ in range(3):
-        if not wait_click_text(driver, DISMISS_LABELS, timeout=1.5):
+    """Clear referral, rating, permission, and what's-new sheets. Never taps Submit."""
+    backed = False
+    for _ in range(6):
+        clicked = False
+        if wait_click_text(driver, DISMISS_LABELS, timeout=1.2):
+            clicked = True
+        else:
+            for description in DISMISS_DESCRIPTIONS:
+                if _click_description(driver, description):
+                    clicked = True
+                    break
+        page = _page_text(driver)
+        if overlay_detected(page):
+            if wait_click_text(driver, OVERLAY_ONLY_DISMISS_LABELS, timeout=0.8):
+                clicked = True
+            elif not clicked and not backed:
+                text = page.lower()
+                if not any(marker in text for marker in LOGIN_MARKERS):
+                    clicked = _press_back(driver)
+                    backed = True
+        if not clicked:
             break
 
 
@@ -105,7 +163,11 @@ def ensure_logged_in(driver: Any) -> str | None:
 def open_search(driver: Any) -> None:
     from appium.webdriver.common.appiumby import AppiumBy
 
-    wait_click_text(driver, SEARCH_LABELS, timeout=3)
+    dismiss_noise(driver)
+    if not wait_click_text(driver, SEARCH_LABELS, timeout=3):
+        for description in SEARCH_DESCRIPTIONS:
+            if _click_description(driver, description):
+                break
     try:
         field = driver.find_element(AppiumBy.CLASS_NAME, "android.widget.EditText")
         field.click()
@@ -184,6 +246,7 @@ def select_legs(driver: Any, legs: list[dict[str, Any]], *, verify_only: bool) -
             continue
         if index == 0:
             open_search(driver)
+        dismiss_noise(driver)
         type_search(driver, player)
         source = find_player_source(driver, player, line, leg.get("stat_type"))
         if source is None:
@@ -238,7 +301,8 @@ def main() -> int:
         missing = select_legs(driver, legs, verify_only=True)
         shot = screenshot_driver(driver, entry_id, "preflight")
         if missing:
-            return fail(f"players_not_found:{','.join(missing)}", screenshot=shot)
+            extra = ":overlay_still_present" if overlay_detected(_page_text(driver)) else ""
+            return fail(f"players_not_found{extra}:{','.join(missing)}", screenshot=shot)
 
         if shadow:
             return skip_shadow(shot)
