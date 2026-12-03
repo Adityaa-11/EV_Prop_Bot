@@ -1150,9 +1150,13 @@ class PrizePicksDirectFeedTests(unittest.IsolatedAsyncioTestCase):
             platform="prizepicks",
             line=0.5,
         )
-        with patch(
-            "api.fetch_dfs_props_from_odds_api",
-            new=AsyncMock(return_value=[fallback_prop]),
+        # The paid Odds API board is opt-in; see PaidBoardFallbackTests for the default.
+        with (
+            patch.dict("os.environ", {"PRIZEPICKS_ODDS_API_FALLBACK": "true"}),
+            patch(
+                "api.fetch_dfs_props_from_odds_api",
+                new=AsyncMock(return_value=[fallback_prop]),
+            ),
         ):
             props = await fetch_prizepicks(FakeSession(), "mlb")
 

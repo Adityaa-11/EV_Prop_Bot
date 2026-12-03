@@ -21,6 +21,7 @@ from typing import Any, Optional
 import aiohttp
 import asyncio
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from fuzzywuzzy import fuzz
 import os
@@ -30,6 +31,15 @@ import time
 import json
 from dotenv import load_dotenv
 from storage import PipelineStore
+from board_parsers import (
+    PP_LEAGUE_IDS,
+    PP_PROJECTION_HOSTS,
+    UD_BOARD_URLS,
+    UD_SPORTS,
+    parse_prizepicks_board,
+    parse_underdog_board,
+    prizepicks_projections_url,
+)
 from automation import (
     PaperPolicy,
     PaperScheduler,
@@ -192,9 +202,12 @@ PAPER_SPORTS = [
 ]
 EXECUTION_MODE = os.getenv("EXECUTION_MODE", "paper").lower()
 
-# Tennis both-overs correlation lane (DFS-board-only, separate from V3 EV)
+# Tennis both-overs correlation lane (DFS-board-only, separate from V3 EV).
+# Off unless asked for. It never fired while the PrizePicks tennis league id was
+# wrong and Underdog tennis went unread. With those fixed it would start writing
+# paper slips that nothing can settle.
 PAPER_TENNIS_BOTH_OVERS_ENABLED = os.getenv(
-    "PAPER_TENNIS_BOTH_OVERS_ENABLED", "true"
+    "PAPER_TENNIS_BOTH_OVERS_ENABLED", "false"
 ).lower() in {"1", "true", "yes"}
 TENNIS_BOTH_OVERS_POLICY = TennisBothOversPolicy()
 LIVE_EXECUTION_ENABLED = os.getenv("LIVE_EXECUTION_ENABLED", "false").lower() in {
@@ -460,50 +473,14 @@ app.add_middleware(
 # CONSTANTS
 # =============================================================================
 
-# PrizePicks league IDs from partner-api.prizepicks.com/leagues (Sep 2026).
-# Note: older docs had NFL=2 / MLB=3 — those IDs swapped (2=MLB, 3=WNBA, 9=NFL).
-PP_LEAGUE_IDS = {
-    "nba": 7,
-    "nfl": 9,
-    "mlb": 2,
-    "nhl": 8,
-    "wnba": 3,
-    "ncaab": 20,  # CBB board
-    "ncaaf": 15,  # CFB board
-    "cfl": 11,
-    "soccer": 82,
-    "mls": 6,
-    "epl": 14,
-    "tennis": 24,  # ATP/WTA — verify at partner-api.prizepicks.com/leagues
-}
-
-# Prefer partner-api (no PerimeterX). Main api.prizepicks.com still returns captcha.
-PP_PROJECTION_HOSTS = (
-    "https://partner-api.prizepicks.com",
-    "https://api.prizepicks.com",
-)
+# PrizePicks league ids, the board hosts and Underdog's sport ids live in
+# board_parsers.py, so the Georgia board poller reads the same ones.
 _pp_direct_sem = asyncio.Semaphore(2)
-
-# Underdog sport_id values observed on /beta/v6/over_under_lines
-UD_SPORTS = {
-    "nba": "NBA",
-    "nfl": "NFL",
-    "mlb": "MLB",
-    "nhl": "NHL",
-    "wnba": "WNBA",
-    "cfl": "CFL",
-    "ncaab": "CBB",
-    "ncaaf": "CFB",
-    # Underdog buckets all soccer under FIFA
-    "soccer": "FIFA",
-    "mls": "FIFA",
-    "epl": "FIFA",
-    # Summer / misc basketball board
-    "summer": "BASKETBALL",
-    "nba_summer": "BASKETBALL",
-    # Tennis boards (ATP/WTA)
-    "tennis": "TENNIS",
-}
+# partner-api answers 429 after about two reads a minute from one IP. On a 429
+# the fetcher waits this long and tries once more. 0 disables the retry.
+PRIZEPICKS_RATE_LIMIT_WAIT_SECONDS = float(
+    os.getenv("PRIZEPICKS_RATE_LIMIT_WAIT_SECONDS", "60")
+)
 
 # Sports included when callers pass sport=all (each scanned separately)
 MAIN_SPORTS = [
@@ -774,6 +751,9 @@ class Prop(BaseModel):
     under_payout_multiplier: float = 1.0
     over_american_price: Optional[int] = None
     under_american_price: Optional[int] = None
+    # False when the app does not offer that side (PrizePicks More-only lines).
+    over_allowed: bool = True
+    under_allowed: bool = True
     captured_at: str = ""
 
 class SharpOdds(BaseModel):
@@ -849,51 +829,35 @@ class GameSummary(BaseModel):
 # PLATFORM FETCHERS
 # =============================================================================
 
-def _parse_prizepicks_board(data: dict[str, Any], sport: str) -> list[Prop]:
-    """Parse PrizePicks JSON:API projections into Prop rows (standard More/Less only)."""
-    included = {i["id"]: i for i in data.get("included", []) if isinstance(i, dict) and "id" in i}
+def _props_from_rows(rows: list[dict[str, Any]]) -> list[Prop]:
     props: list[Prop] = []
-    sport_u = sport.upper()
-
-    for proj in data.get("data", []) or []:
+    for row in rows:
         try:
-            attrs = proj.get("attributes") or {}
-            odds_type = (attrs.get("odds_type") or "standard").lower()
-            # Goblin/demon have different payouts / often one-sided; skip for EV matching.
-            if odds_type != "standard":
-                continue
-            if attrs.get("is_live"):
-                continue
-
-            player_id = (
-                ((proj.get("relationships") or {}).get("new_player") or {})
-                .get("data") or {}
-            ).get("id")
-            player_data = (included.get(player_id) or {}).get("attributes") or {}
-            name = (
-                player_data.get("display_name")
-                or player_data.get("name")
-                or "Unknown"
-            )
-            line_score = attrs.get("line_score")
-            if line_score is None:
-                continue
-
-            props.append(
-                Prop(
-                    id=f"pp_{proj.get('id', '')}",
-                    player_name=str(name).strip(),
-                    team=player_data.get("team", "") or "",
-                    sport=sport_u,
-                    stat_type=attrs.get("stat_type") or attrs.get("stat_display_name") or "",
-                    platform="prizepicks",
-                    line=float(line_score),
-                    game_time=attrs.get("start_time") or "",
-                )
-            )
-        except Exception:
+            props.append(Prop(**row))
+        except Exception:  # noqa: BLE001 - one malformed row must not sink the board
             continue
     return props
+
+
+def _parse_prizepicks_board(data: dict[str, Any], sport: str) -> list[Prop]:
+    """Parse PrizePicks JSON:API projections into Prop rows (regular lines only)."""
+    return _props_from_rows(parse_prizepicks_board(data, sport))
+
+
+@dataclass
+class BoardFetch:
+    """What a DFS app said when asked for its board directly."""
+
+    props: list[Prop] = field(default_factory=list)
+    # ok | empty (reachable, nothing for this sport) | rate_limited | blocked |
+    # error | unsupported
+    status: str = "error"
+    source: str = "direct"
+    detail: str | None = None
+
+
+# The host answered and refused. Asking again from the same IP will not help.
+BOARD_BLOCKED_STATUSES = {401, 403, 451}
 
 
 def _prizepicks_payload_blocked(data: Any) -> bool:
@@ -909,16 +873,18 @@ def _prizepicks_payload_blocked(data: Any) -> bool:
 async def fetch_prizepicks_direct(
     session: aiohttp.ClientSession,
     sport: str,
-) -> tuple[list[Prop], str | None]:
-    """Fetch props from PrizePicks public board hosts (partner-api first).
+) -> BoardFetch:
+    """Fetch one league's board from PrizePicks, partner-api first.
 
-    Returns ``(props, source_or_failure_reason)``. ``source`` is a host label on
-    success; on total failure props is empty and the second value is a reason.
+    A reachable board with nothing for the league is ``empty`` and ends the
+    attempt, and so does a rate limit. api.prizepicks.com sits behind a captcha
+    and cannot have a different answer, so it is only a second try when
+    partner-api itself fails.
     """
     league_id = PP_LEAGUE_IDS.get(sport.lower())
     if not league_id:
         print(f"[PrizePicks Direct] Unknown sport: {sport}")
-        return [], f"unknown sport {sport}"
+        return BoardFetch(status="unsupported", detail=f"unknown sport {sport}")
 
     headers = {
         "User-Agent": (
@@ -938,49 +904,121 @@ async def fetch_prizepicks_direct(
         "sec-fetch-site": "same-site",
     }
 
-    last_reason = "no_direct_hosts"
-    query = f"/projections?league_id={league_id}&per_page=250&single_stat=true"
+    async def read(url: str) -> tuple[int, Any]:
+        async with session.get(url, headers=headers, timeout=45) as resp:
+            if resp.status != 200:
+                return resp.status, None
+            return 200, await resp.json(content_type=None)
 
+    attempts: list[str] = []
+    blocked = False
     async with _pp_direct_sem:
         for host in PP_PROJECTION_HOSTS:
-            url = f"{host}{query}"
+            url = prizepicks_projections_url(host, league_id)
             source = "partner_api" if "partner-api" in host else "api_prizepicks"
             try:
-                async with session.get(url, headers=headers, timeout=45) as resp:
+                status, data = await read(url)
+                if status == 429 and PRIZEPICKS_RATE_LIMIT_WAIT_SECONDS > 0:
                     print(
-                        f"[PrizePicks Direct] {source} status={resp.status} "
-                        f"for {sport.upper()} league_id={league_id}"
+                        f"[PrizePicks Direct] {source} rate limited for {sport.upper()}; "
+                        f"one retry in {PRIZEPICKS_RATE_LIMIT_WAIT_SECONDS:.0f}s"
                     )
-                    if resp.status == 429:
-                        last_reason = f"429 on {source}"
-                        continue
-                    if resp.status != 200:
-                        last_reason = f"status {resp.status} on {source}"
-                        continue
+                    await asyncio.sleep(PRIZEPICKS_RATE_LIMIT_WAIT_SECONDS)
+                    status, data = await read(url)
+                print(
+                    f"[PrizePicks Direct] {source} status={status} "
+                    f"for {sport.upper()} league_id={league_id}"
+                )
+                if status == 429:
+                    # Come back later. The captcha host is not a way around a rate limit.
+                    return BoardFetch([], "rate_limited", source, f"{source}: status 429")
+                if status != 200:
+                    blocked = blocked or status in BOARD_BLOCKED_STATUSES
+                    attempts.append(f"{source}: status {status}")
+                    continue
 
-                    data = await resp.json(content_type=None)
-                    if _prizepicks_payload_blocked(data):
-                        last_reason = f"captcha/blocked on {source}"
-                        print(f"[PrizePicks Direct] Blocked by anti-bot on {source}")
-                        continue
-                    if not isinstance(data, dict):
-                        last_reason = f"invalid payload on {source}"
-                        continue
+                if _prizepicks_payload_blocked(data):
+                    blocked = True
+                    attempts.append(f"{source}: captcha")
+                    print(f"[PrizePicks Direct] Blocked by anti-bot on {source}")
+                    continue
+                if not isinstance(data.get("data"), list):
+                    attempts.append(f"{source}: invalid payload")
+                    continue
 
-                    props = _parse_prizepicks_board(data, sport)
-                    if props:
-                        print(
-                            f"[PrizePicks Direct] Got {len(props)} standard props "
-                            f"for {sport.upper()} via {source}"
-                        )
-                        return props, source
-                    last_reason = f"empty board on {source}"
+                props = _parse_prizepicks_board(data, sport)
+                if props:
+                    print(
+                        f"[PrizePicks Direct] Got {len(props)} regular props "
+                        f"for {sport.upper()} via {source}"
+                    )
+                    return BoardFetch(props, "ok", source)
+                return BoardFetch(
+                    [],
+                    "empty",
+                    source,
+                    f"{source}: no regular lines for league {league_id}",
+                )
             except Exception as exc:  # noqa: BLE001
-                last_reason = f"{type(exc).__name__} on {source}: {exc}"
+                attempts.append(f"{source}: {type(exc).__name__}: {exc}")
                 print(f"[PrizePicks Direct] Error on {source}: {exc}")
 
-    return [], last_reason
+    return BoardFetch(
+        [],
+        "blocked" if blocked else "error",
+        "partner_api",
+        "; ".join(attempts)[:240] or "no direct hosts",
+    )
 
+
+async def _finish_board_fetch(
+    session: aiohttp.ClientSession,
+    platform: str,
+    sport: str,
+    result: BoardFetch,
+) -> list[Prop]:
+    """Record feed health from the direct call, then decide about the paid fallback.
+
+    An empty board is an answer and a rate limit clears in a minute, so neither
+    buys a board. The Odds API us_dfs board is only fetched when the app could
+    not be reached and the platform's fallback flag is on.
+    """
+    prop_sport = sport.upper()
+    if result.status != "unsupported":
+        _record_feed_health(
+            platform,
+            status=result.status,
+            source=result.source,
+            count=len(result.props),
+            detail=result.detail,
+            sport=prop_sport,
+        )
+    if result.status in {"ok", "empty", "rate_limited"} or not odds_api_board_fallback_enabled(platform):
+        return result.props
+
+    print(f"[{platform}] Direct board unavailable ({result.detail}); buying it from Odds API DFS")
+    try:
+        props = await fetch_dfs_props_from_odds_api(session, sport, platform)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[{platform}] Odds API DFS error for {prop_sport}: {exc}")
+        _record_feed_health(
+            platform,
+            status="error",
+            source="odds_api_dfs",
+            count=0,
+            detail=f"direct={result.detail}; odds_api={exc}"[:240],
+            sport=prop_sport,
+        )
+        return []
+    _record_feed_health(
+        platform,
+        status="fallback" if props else "error",
+        source="odds_api_dfs",
+        count=len(props),
+        detail=f"direct={result.detail}"[:240],
+        sport=prop_sport,
+    )
+    return props
 
 
 # -------------------------------
@@ -1193,6 +1231,20 @@ async def _odds_api_get(
     return 429, {"message": "No Odds API key with remaining quota"}
 
 
+def odds_api_board_fallback_enabled(platform: str) -> bool:
+    """Buying a DFS board from the Odds API is opt-in per platform.
+
+    The us_dfs board costs a credit per event-market (DFS_EVENT_LIMIT x
+    DFS_MARKET_LIMIT per platform, every scan). Set
+    <PLATFORM>_ODDS_API_FALLBACK=true to allow it.
+    """
+    return os.getenv(f"{platform.upper()}_ODDS_API_FALLBACK", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
 async def fetch_dfs_props_from_odds_api(
     session: aiohttp.ClientSession,
     sport: str,
@@ -1376,181 +1428,39 @@ async def fetch_dfs_props_from_odds_api(
     return props
 
 async def fetch_prizepicks(session: aiohttp.ClientSession, sport: str) -> list[Prop]:
-    """Fetch PrizePicks props from partner-api first; Odds API us_dfs is fallback.
+    """Fetch PrizePicks props straight from PrizePicks. No Odds API credits.
 
-    ``api.prizepicks.com`` remains PerimeterX-gated on server IPs. The undocumented
-    ``partner-api.prizepicks.com`` board feed currently returns JSON without captcha
-    (same shape as the app projections API).
+    Buying the board from the Odds API is opt-in (PRIZEPICKS_ODDS_API_FALLBACK).
     """
-    prop_sport = sport.upper()
-
-    async def _odds_api_fallback(reason: str) -> list[Prop]:
-        print(f"[PrizePicks] Direct unavailable ({reason}); falling back to Odds API DFS")
-        try:
-            props = await fetch_dfs_props_from_odds_api(session, sport, "prizepicks")
-        except Exception as exc:  # noqa: BLE001
-            _record_feed_health(
-                "prizepicks",
-                status="error",
-                source="odds_api_dfs",
-                count=0,
-                detail=f"{reason}; odds_api={exc}"[:240],
-                sport=prop_sport,
-            )
-            print(f"[PrizePicks] Odds API DFS error for {prop_sport}: {exc}")
-            return []
-
-        if props:
-            print(f"[PrizePicks] Got {len(props)} props from Odds API for {prop_sport}")
-            _record_feed_health(
-                "prizepicks",
-                status="fallback",
-                source="odds_api_dfs",
-                count=len(props),
-                detail=reason,
-                sport=prop_sport,
-            )
-        else:
-            print(f"[PrizePicks] Odds API DFS also returned 0 props for {prop_sport}")
-            _record_feed_health(
-                "prizepicks",
-                status="error",
-                source="odds_api_dfs",
-                count=0,
-                detail=reason,
-                sport=prop_sport,
-            )
-        return props
-
-    props, source_or_reason = await fetch_prizepicks_direct(session, sport)
-    if props and source_or_reason:
-        _record_feed_health(
-            "prizepicks",
-            status="ok",
-            source=source_or_reason,
-            count=len(props),
-            sport=prop_sport,
-        )
-        return props
-
-    return await _odds_api_fallback(source_or_reason or "direct empty")
+    return await _finish_board_fetch(
+        session,
+        "prizepicks",
+        sport,
+        await fetch_prizepicks_direct(session, sport),
+    )
 
 
 def _parse_underdog_board(data: dict[str, Any], sport: str) -> list[Prop]:
-    """Parse Underdog /v1 over_under_lines JSON into Prop rows."""
-    sport_l = sport.lower()
-    target_sport = UD_SPORTS.get(sport_l)
-    if not target_sport or not isinstance(data, dict):
-        return []
-    prop_sport = sport_l.upper()
-    games = {g["id"]: g for g in data.get("games", []) if isinstance(g, dict) and "id" in g}
-    appearances = {
-        a["id"]: a for a in data.get("appearances", []) if isinstance(a, dict) and "id" in a
-    }
-    players = {p["id"]: p for p in data.get("players", []) if isinstance(p, dict) and "id" in p}
-    print(
-        f"[Underdog] Found {len(games)} games, {len(appearances)} appearances, {len(players)} players"
-    )
-    lines = data.get("over_under_lines", [])
-    print(f"[Underdog] Found {len(lines)} over_under_lines")
-
-    props: list[Prop] = []
-    skipped_incomplete = 0
-    for line in lines:
-        try:
-            ou = line.get("over_under", {})
-            app_stat = ou.get("appearance_stat", {})
-            app_id = app_stat.get("appearance_id")
-            app = appearances.get(app_id, {})
-            match_id = app.get("match_id")
-            game = games.get(match_id, {})
-            game_sport = game.get("sport_id", "")
-            if game_sport != target_sport:
-                continue
-
-            player_id = app.get("player_id")
-            player = players.get(player_id, {})
-            stat_type = (app_stat.get("display_stat") or app_stat.get("stat") or "").strip()
-            stat_value = line.get("stat_value")
-            if stat_value is None or not player:
-                continue
-
-            options_by_choice = {
-                str(option.get("choice") or "").lower(): option
-                for option in (line.get("options") or [])
-            }
-            higher = options_by_choice.get("higher") or options_by_choice.get("over")
-            lower = options_by_choice.get("lower") or options_by_choice.get("under")
-            if not higher or not lower:
-                skipped_incomplete += 1
-                continue
-            try:
-                higher_mult = float(higher.get("payout_multiplier") or 1.0)
-                lower_mult = float(lower.get("payout_multiplier") or 1.0)
-            except (TypeError, ValueError):
-                higher_mult, lower_mult = 1.0, 1.0
-            if higher_mult <= 0:
-                higher_mult = 1.0
-            if lower_mult <= 0:
-                lower_mult = 1.0
-
-            def _american(option: dict[str, Any]) -> int | None:
-                raw = option.get("american_price")
-                if raw is None:
-                    return None
-                try:
-                    return int(float(str(raw).replace("+", "")))
-                except (TypeError, ValueError):
-                    return None
-
-            name = f"{player.get('first_name', '')} {player.get('last_name', '')}".strip()
-            if not name:
-                continue
-
-            game_title = game.get("title", "") or game.get("abbreviated_title", "")
-            team = game_title.split(" @ ")[0] if " @ " in game_title else ""
-            props.append(
-                Prop(
-                    id=f"ud_{line.get('id', '')}",
-                    player_name=name,
-                    team=team,
-                    sport=prop_sport,
-                    stat_type=stat_type,
-                    platform="underdog",
-                    line=float(stat_value),
-                    game_time=game.get("scheduled_at", ""),
-                    over_payout_multiplier=higher_mult,
-                    under_payout_multiplier=lower_mult,
-                    over_american_price=_american(higher),
-                    under_american_price=_american(lower),
-                )
-            )
-        except Exception:
-            continue
-    if skipped_incomplete:
-        print(f"[Underdog] Skipped incomplete option pairs: {skipped_incomplete}")
-    return props
+    """Parse Underdog /v1 over_under_lines JSON into Prop rows (two-sided lines only)."""
+    return _props_from_rows(parse_underdog_board(data, sport))
 
 
-async def fetch_underdog(session: aiohttp.ClientSession, sport: str) -> list[Prop]:
-    """Fetch Underdog props from their public board API (no Odds API credits).
+async def fetch_underdog_direct(
+    session: aiohttp.ClientSession,
+    sport: str,
+) -> BoardFetch:
+    """Fetch one sport's lines from Underdog's public board, /v1 first.
 
-    Underdog retired ``/beta/v6/over_under_lines`` with HTTP 426; the live board is
-    now ``/v1/over_under_lines``. Odds API DFS remains a last-resort fallback only.
+    The board is every sport in one payload. If /v1 answers and has nothing for
+    this sport that is ``empty``. The retired /beta/v6 URL is only a second try
+    when /v1 itself fails.
     """
     sport_l = sport.lower()
     target_sport = UD_SPORTS.get(sport_l)
     if not target_sport:
         print(f"[Underdog] No sport mapping for {sport}")
-        return []
-    # Keep the caller's sport key on props so Odds API matching stays consistent
-    # (e.g. mls maps to Underdog FIFA but still tags props as MLS).
-    prop_sport = sport_l.upper()
+        return BoardFetch(status="unsupported", detail=f"unknown sport {sport}")
 
-    urls = [
-        "https://api.underdogfantasy.com/v1/over_under_lines",
-        "https://api.underdogfantasy.com/beta/v6/over_under_lines",
-    ]
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": "application/json",
@@ -1559,61 +1469,59 @@ async def fetch_underdog(session: aiohttp.ClientSession, sport: str) -> list[Pro
         "Referer": "https://app.underdogsports.com/",
     }
 
-    async def _odds_api_fallback(reason: str) -> list[Prop]:
-        print(f"[Underdog] Direct API unavailable ({reason}); falling back to Odds API DFS")
-        props = await fetch_dfs_props_from_odds_api(session, sport, "underdog")
-        if props:
-            print(f"[Underdog] Got {len(props)} props from Odds API for {prop_sport}")
-            _record_feed_health(
-                "underdog",
-                status="fallback",
-                source="odds_api_dfs",
-                count=len(props),
-                detail=reason,
-                sport=prop_sport,
-            )
-        else:
-            print(f"[Underdog] Odds API DFS also returned 0 props for {prop_sport}")
-            _record_feed_health(
-                "underdog",
-                status="error",
-                source="odds_api_dfs",
-                count=0,
-                detail=reason,
-                sport=prop_sport,
-            )
-        return props
-
-    last_reason = "no_direct_endpoints"
-    try:
-        for url in urls:
+    attempts: list[str] = []
+    blocked = False
+    for url in UD_BOARD_URLS:
+        source = "direct_v1" if "/v1/" in url else "direct_beta_v6"
+        try:
             async with session.get(url, headers=headers, timeout=45) as resp:
                 print(f"[Underdog] API response status: {resp.status} ({url})")
+                if resp.status == 429:
+                    return BoardFetch([], "rate_limited", source, f"{source}: status 429")
                 if resp.status != 200:
-                    last_reason = f"status {resp.status} on {url}"
+                    blocked = blocked or resp.status in BOARD_BLOCKED_STATUSES
+                    attempts.append(f"{source}: status {resp.status}")
                     continue
                 data = await resp.json()
-                if not isinstance(data, dict):
-                    last_reason = f"invalid payload on {url}"
+                if not isinstance(data, dict) or not isinstance(data.get("over_under_lines"), list):
+                    attempts.append(f"{source}: invalid payload")
                     continue
                 props = _parse_underdog_board(data, sport)
                 if props:
-                    print(f"[Underdog] Returning {len(props)} props for {prop_sport} (ud={target_sport})")
-                    _record_feed_health(
-                        "underdog",
-                        status="ok",
-                        source="direct_v1" if "/v1/" in url else "direct_beta_v6",
-                        count=len(props),
-                        sport=prop_sport,
+                    print(
+                        f"[Underdog] Returning {len(props)} props for {sport_l.upper()} "
+                        f"(ud={target_sport}) via {source}"
                     )
-                    return props
-                last_reason = f"empty board on {url}"
-        return await _odds_api_fallback(last_reason)
-    except Exception as e:
-        print(f"[Underdog] Error: {e}")
-        import traceback
-        traceback.print_exc()
-        return await _odds_api_fallback(str(e))
+                    return BoardFetch(props, "ok", source)
+                return BoardFetch(
+                    [],
+                    "empty",
+                    source,
+                    f"{source}: no two-sided {target_sport} lines on the board",
+                )
+        except Exception as exc:  # noqa: BLE001
+            attempts.append(f"{source}: {type(exc).__name__}: {exc}")
+            print(f"[Underdog] Error on {source}: {exc}")
+
+    return BoardFetch(
+        [],
+        "blocked" if blocked else "error",
+        "direct_v1",
+        "; ".join(attempts)[:240] or "no direct endpoints",
+    )
+
+
+async def fetch_underdog(session: aiohttp.ClientSession, sport: str) -> list[Prop]:
+    """Fetch Underdog props straight from Underdog. No Odds API credits.
+
+    Buying the board from the Odds API is opt-in (UNDERDOG_ODDS_API_FALLBACK).
+    """
+    return await _finish_board_fetch(
+        session,
+        "underdog",
+        sport,
+        await fetch_underdog_direct(session, sport),
+    )
 
 
 async def fetch_sleeper_picks(session: aiohttp.ClientSession, sport: str) -> list[Prop]:
@@ -2066,29 +1974,34 @@ async def _fetch_pp_ud_with_relay(
     session: aiohttp.ClientSession,
     sport: str,
 ) -> list[Prop]:
+    """PrizePicks and Underdog props: a fresh Georgia relay first, direct reads for the rest.
+
+    The relay replaces a sport's whole snapshot, so when the poller could reach
+    only one app the other one is read directly here instead of going missing.
+    """
     relay, captured_at = _relay_props_for_sport(sport)
-    if relay:
-        counts = {
-            platform: sum(1 for prop in relay if prop.platform == platform)
-            for platform in ("prizepicks", "underdog")
-        }
-        for platform, count in counts.items():
-            if not count:
-                continue
-            _record_feed_health(
-                platform,
-                status="ok",
-                source="georgia_relay",
-                count=count,
-                detail=f"relay_captured_at={captured_at}",
-                sport=sport.upper(),
-            )
-        return relay
-    pp, ud = await asyncio.gather(
-        fetch_prizepicks(session, sport),
-        fetch_underdog(session, sport),
-    )
-    return [*pp, *ud]
+    counts = {
+        platform: sum(1 for prop in relay if prop.platform == platform)
+        for platform in ("prizepicks", "underdog")
+    }
+    for platform, count in counts.items():
+        if not count:
+            continue
+        _record_feed_health(
+            platform,
+            status="ok",
+            source="georgia_relay",
+            count=count,
+            detail=f"relay_captured_at={captured_at}",
+            sport=sport.upper(),
+        )
+    direct = []
+    if not counts["prizepicks"]:
+        direct.append(fetch_prizepicks(session, sport))
+    if not counts["underdog"]:
+        direct.append(fetch_underdog(session, sport))
+    fetched = await asyncio.gather(*direct)
+    return [*relay, *[prop for props in fetched for prop in props]]
 
 
 async def collect_props(
@@ -2793,14 +2706,61 @@ def _record_feed_health(
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
     store.set_state(f"feed_health:{platform}", payload)
+    if sport:
+        store.set_state(f"feed_health:{platform}:{sport.upper()}", payload)
     return payload
 
 
+FEED_HEALTH_PLATFORMS = ("underdog", "prizepicks", "dabble")
+
+
+def _feed_health_sports() -> list[str]:
+    """Sports whose boards the paper scans depend on."""
+    return [sport.upper() for sport in (PAPER_SPORTS or ["mlb", "nfl", "ncaaf"])]
+
+
+def _feed_health_by_sport() -> dict[str, dict[str, Any]]:
+    """Latest board result per platform and sport, the tennis lane included."""
+    sports = list(dict.fromkeys([*_feed_health_sports(), "TENNIS"]))
+    by_sport: dict[str, dict[str, Any]] = {}
+    for platform in FEED_HEALTH_PLATFORMS:
+        by_sport[platform] = {}
+        for sport in sports:
+            record = store.get_state(f"feed_health:{platform}:{sport}")
+            if record:
+                by_sport[platform][sport] = record
+    return by_sport
+
+
 def _feed_health_snapshot() -> dict[str, Any]:
-    return {
-        platform: store.get_state(f"feed_health:{platform}") or {"status": "unknown"}
-        for platform in ("underdog", "prizepicks", "dabble")
-    }
+    """One headline record per platform: the newest result for a scheduled sport.
+
+    Health used to be one record per platform that every sport overwrote. The
+    tennis lane polls every five minutes, so its empty boards were what
+    /api/health and the ops alerts showed for PrizePicks and Underdog.
+    """
+    scheduled = set(_feed_health_sports())
+    snapshot: dict[str, Any] = {}
+    for platform in FEED_HEALTH_PLATFORMS:
+        records = [
+            record
+            for sport in scheduled
+            if (record := store.get_state(f"feed_health:{platform}:{sport}"))
+        ]
+        if records:
+            snapshot[platform] = max(records, key=lambda item: str(item.get("checked_at") or ""))
+            continue
+        # Records written before health was kept per sport.
+        legacy = store.get_state(f"feed_health:{platform}") or {}
+        legacy_sport = str(legacy.get("sport") or "").upper()
+        if legacy and (not legacy_sport or legacy_sport in scheduled):
+            snapshot[platform] = legacy
+        else:
+            snapshot[platform] = {
+                "status": "unknown",
+                "detail": "no board read for a scheduled sport yet",
+            }
+    return snapshot
 
 
 def _board_relay_snapshot() -> dict[str, Any]:
@@ -2884,7 +2844,7 @@ async def _alert_scheduler_cycle(result: dict[str, Any]) -> None:
 
     feed = _feed_health_snapshot()
     underdog = feed.get("underdog") or {}
-    if underdog.get("status") in {"fallback", "error", "empty"}:
+    if underdog.get("status") in {"fallback", "error", "empty", "blocked", "rate_limited"}:
         await _maybe_ops_alert(
             "feed_underdog_degraded",
             "Underdog feed degraded",
@@ -2896,7 +2856,7 @@ async def _alert_scheduler_cycle(result: dict[str, Any]) -> None:
             color=0xEF4444,
         )
     prizepicks = feed.get("prizepicks") or {}
-    if prizepicks.get("status") in {"error", "empty"}:
+    if prizepicks.get("status") in {"error", "empty", "blocked", "rate_limited"}:
         await _maybe_ops_alert(
             "feed_prizepicks_empty",
             "PrizePicks feed empty/error",
@@ -4194,6 +4154,7 @@ async def health():
             "scan_cap": PAPER_DAILY_SCAN_CAP,
         },
         "feed_health": _feed_health_snapshot(),
+        "feed_health_by_sport": _feed_health_by_sport(),
         "board_relay": _board_relay_snapshot(),
         "dry_spell": {
             "last_entry_created_at": _newest_paper_created_at(),
@@ -4556,6 +4517,9 @@ async def get_ev_plays(
             representative = exact_line_odds[0]
             recommended = consensus["recommended_play"]
             win_prob = consensus["win_probability"]
+            # The app has to offer the side the books favour.
+            if not (prop.over_allowed if recommended == "OVER" else prop.under_allowed):
+                continue
             
             default_be = BREAKEVEN.get(prop.platform, {}).get("default", 54.34)
             ev_pct = win_prob - default_be
