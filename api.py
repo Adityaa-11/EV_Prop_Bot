@@ -331,7 +331,28 @@ class OddsAPIKeyManager:
             return False
         enabled = [i for i in range(len(self.keys)) if i not in self.disabled_indices]
         return not enabled or enabled == [self.current_index]
-    
+
+    def reprobe_due(self) -> bool:
+        """True when every key is flagged empty and the re-probe cooldown has passed."""
+        if not self.keys or len(self.disabled_indices) < len(self.keys):
+            return False
+        if not self._last_reprobe_at:
+            return True
+        return time.monotonic() - self._last_reprobe_at >= self.reprobe_seconds
+
+    def record_probe(self, index: int, remaining: int, used: int) -> bool:
+        """Store a free usage reading for one key. Returns True if it re-enabled the key."""
+        if not 0 <= index < len(self.keys):
+            return False
+        self.key_usage[self.keys[index][:8]] = {"remaining": remaining, "used": used}
+        if remaining <= 5 or index not in self.disabled_indices:
+            return False
+        self.disabled_indices.discard(index)
+        if self.current_index in self.disabled_indices:
+            self.current_index = index
+        print(f"[API Keys] Key {index + 1} has {remaining} credits again; re-enabled")
+        return True
+
     def update_usage(self, remaining: int, used: int):
         """Update usage tracking for current key."""
         if self.current_key:
@@ -1080,6 +1101,53 @@ def _safe_id(*parts: str) -> str:
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
+# /v4/sports does not count against the usage quota but still returns the
+# x-requests-remaining header, so it is a free way to read a key's balance.
+ODDS_API_USAGE_URL = "https://api.the-odds-api.com/v4/sports"
+
+
+async def reprobe_exhausted_odds_keys(session: aiohttp.ClientSession) -> int:
+    """Re-check flagged keys for free and re-enable any that have credits again.
+
+    Once every key was flagged empty nothing ever looked again: paper ticks and
+    ``_odds_api_get`` both return before sending a request, so the monthly reset
+    went unnoticed until the next redeploy. Runs at most once per
+    ``ODDS_API_REPROBE_SECONDS`` and costs no credits.
+    """
+    if not api_key_manager.reprobe_due():
+        return 0
+    api_key_manager._last_reprobe_at = time.monotonic()
+    restored = 0
+    for index, key in enumerate(list(api_key_manager.keys)):
+        try:
+            async with session.get(
+                ODDS_API_USAGE_URL,
+                params={"apiKey": key},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as response:
+                status = response.status
+                remaining = response.headers.get("x-requests-remaining")
+                used = response.headers.get("x-requests-used")
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            continue
+        if status != 200 or not remaining or not remaining.isdigit():
+            continue
+        if api_key_manager.record_probe(
+            index,
+            int(remaining),
+            int(used) if used and used.isdigit() else 0,
+        ):
+            restored += 1
+    if restored:
+        print(f"[API Keys] Free re-probe re-enabled {restored} key(s)")
+    return restored
+
+
+def odds_api_enabled() -> bool:
+    """Paid Odds API calls stay off until this is explicitly true."""
+    return os.getenv("ODDS_API_ENABLED", "false").lower() in {"1", "true", "yes"}
+
+
 async def _odds_api_get(
     session: aiohttp.ClientSession,
     url: str,
@@ -1087,6 +1155,8 @@ async def _odds_api_get(
     timeout: int = 20,
 ) -> tuple[int, Any]:
     """GET The Odds API with quota tracking and bounded key rotation."""
+    if not odds_api_enabled():
+        return 403, {"message": "odds_api_disabled"}
     if api_key_manager.quota_exhausted():
         return 429, {"message": "No Odds API key with remaining quota"}
 
@@ -3158,8 +3228,20 @@ async def run_paper_tick(sport: str) -> dict[str, Any]:
             status_code=422,
             detail=f"sport must be one of {sorted(ODDS_API_SPORTS)}",
         )
+    if not odds_api_enabled():
+        latest = {
+            "status": "waiting",
+            "sport": normalized_sport.upper(),
+            "message": "odds_api_disabled",
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+        store.set_state("paper_latest", latest)
+        return {**latest, "created_entries": [], "created_count": 0}
 
     async with refresh_locks[f"paper_tick:{normalized_sport}"]:
+        if api_key_manager.reprobe_due():
+            async with aiohttp.ClientSession() as session:
+                await reprobe_exhausted_odds_keys(session)
         if api_key_manager.quota_exhausted():
             latest = {
                 "status": "waiting",
