@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import itertools
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,9 @@ class PaperPolicy:
     near_lock_hours: float = 48.0
     # 2-leg 3x break-even is ~57.735% independent. Require true +EV pairs.
     min_leg_win: float = 57.7
+    # Floors for apps that do not pay 3x on two picks. Underdog pays 3.5x, so its
+    # break-even is 53.45% per pick. Platforms not listed use min_leg_win.
+    platform_min_leg_win: Mapping[str, float] = field(default_factory=dict, hash=False)
     min_leg_books: int = 3
     max_leg_dispersion: float = 4.0
     require_line_stability: bool = False
@@ -33,10 +36,23 @@ class PaperPolicy:
     # One player on at most one open/new slip per slate (stops Geno x5).
     max_entries_per_player: int = 1
 
+    def leg_floor(self, platform: str | None) -> float:
+        """Minimum leg win probability for one platform."""
+        key = str(platform or "").lower()
+        return float(self.platform_min_leg_win.get(key, self.min_leg_win))
+
+    def lowest_leg_floor(self) -> float:
+        """Lowest floor of any platform, for a scan that feeds all of them."""
+        floors = [float(value) for value in self.platform_min_leg_win.values()]
+        return min([float(self.min_leg_win), *floors])
+
 
 PAYOUTS = {
     "prizepicks": {2: 3.0},
-    "underdog": {2: 3.0},
+    # Underdog pays 3.5x on two standard picks (each shows as 1.87x in the app).
+    # Read in the app on 2026-12-09: 2 picks 3.5x, 3 picks 6.5x, 4 picks 12x,
+    # 5 picks 20x. A shaded pick scales it by its payout_multiplier (3.5 x 0.91 = 3.18x).
+    "underdog": {2: float(os.getenv("PAPER_UNDERDOG_2LEG_PAYOUT", "3.5"))},
     # Dabble GA All-In 2-pick live baseMultiplier is 3.0 (api.dabble.com/dfs-dividends/multipliers).
     "dabble": {2: float(os.getenv("PAPER_DABBLE_2LEG_PAYOUT", "3.0"))},
 }
@@ -80,8 +96,8 @@ def _side_payout_multiplier(play: dict[str, Any]) -> float:
 def _entry_payout_multiplier(base_multiplier: float, legs: tuple[dict[str, Any], ...] | list[dict[str, Any]]) -> float:
     """Scale the platform base payout by each selected side's payout_multiplier.
 
-    Equal-odds Underdog/PrizePicks sides use 1.0, so this stays at the classic
-    2-leg 3x. Juiced chalk (<1) and plus-money sides (>1) adjust ROI honestly.
+    Standard sides use 1.0, so the entry pays the platform base (3x, or 3.5x on
+    Underdog). Juiced chalk (<1) and plus-money sides (>1) adjust ROI honestly.
     """
     scaled = float(base_multiplier)
     for leg in legs:
@@ -89,13 +105,48 @@ def _entry_payout_multiplier(base_multiplier: float, legs: tuple[dict[str, Any],
     return scaled
 
 
+def _american_implied(odds: Any) -> float | None:
+    try:
+        value = float(odds)
+    except (TypeError, ValueError):
+        return None
+    if value == 0:
+        return None
+    return 100 / (value + 100) if value > 0 else -value / (-value + 100)
+
+
+def _platform_own_probability(play: dict[str, Any]) -> float | None:
+    """The app's own no-vig chance for the chosen side, from its two-sided price.
+
+    Underdog publishes a price for both sides of every line. This is recorded
+    beside the pick as a second opinion. It never prices or gates a pick.
+    """
+    prop = play.get("prop") or {}
+    over = _american_implied(prop.get("over_american_price"))
+    under = _american_implied(prop.get("under_american_price"))
+    side = str(play.get("recommended_play") or "").upper()
+    if over is None or under is None or side not in {"OVER", "UNDER"}:
+        return None
+    chosen = over if side == "OVER" else under
+    return round(chosen / (over + under) * 100, 2)
+
+
+def _platform_own_gap(play: dict[str, Any]) -> float | None:
+    """Sportsbook consensus minus the app's own number, in points."""
+    own = _platform_own_probability(play)
+    if own is None:
+        return None
+    return round(float(play.get("win_probability", 0)) - own, 2)
+
+
 def _leg_tier(play: dict[str, Any], policy: PaperPolicy) -> str | None:
     consensus = play.get("consensus", {})
     probability = float(play.get("win_probability", 0))
     books = int(consensus.get("book_count", 0))
     dispersion = float(consensus.get("dispersion", 100))
+    platform = (play.get("prop") or {}).get("platform")
     if (
-        probability >= policy.min_leg_win
+        probability >= policy.leg_floor(platform)
         and books >= policy.min_leg_books
         and dispersion <= policy.max_leg_dispersion
     ):
@@ -117,6 +168,24 @@ def player_names_from_entries(entries: list[dict[str, Any]]) -> set[str]:
     return names
 
 
+def _same_game_without_event_id(first_prop: dict[str, Any], second_prop: dict[str, Any]) -> bool:
+    """Same start time plus the same matchup or team means the same game.
+
+    Board props carry no event_id until they match a sportsbook event. Underdog
+    reprices same-game pairs (3.28x instead of 3.5x on 2026-12-09), so the base
+    payout only holds across different games.
+    """
+    first_time = first_prop.get("game_time")
+    if not first_time or first_time != second_prop.get("game_time"):
+        return False
+    for key in ("opponent", "team"):
+        first_value = str(first_prop.get(key) or "").strip().lower()
+        second_value = str(second_prop.get(key) or "").strip().lower()
+        if first_value and first_value == second_value:
+            return True
+    return False
+
+
 def _compatible(first: dict[str, Any], second: dict[str, Any]) -> bool:
     first_prop = first.get("prop", {})
     second_prop = second.get("prop", {})
@@ -127,6 +196,8 @@ def _compatible(first: dict[str, Any], second: dict[str, Any]) -> bool:
     first_event = first_prop.get("event_id")
     second_event = second_prop.get("event_id")
     if first_event and second_event and first_event == second_event:
+        return False
+    if not (first_event and second_event) and _same_game_without_event_id(first_prop, second_prop):
         return False
     return True
 
@@ -318,6 +389,8 @@ def build_paper_entries(
                             "under_probability": leg.get("under_probability"),
                             "book_count": leg.get("consensus", {}).get("book_count", 0),
                             "payout_multiplier": round(_side_payout_multiplier(leg), 4),
+                            "platform_own_probability": _platform_own_probability(leg),
+                            "platform_own_gap": _platform_own_gap(leg),
                             "entry_line": leg["prop"]["line"],
                             "closing_line": None,
                             "line_clv": None,

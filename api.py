@@ -124,6 +124,10 @@ PAPER_POLICY = PaperPolicy(
     max_far_open_entries=int(os.getenv("PAPER_MAX_FAR_OPEN_ENTRIES", "50")),
     near_lock_hours=float(os.getenv("PAPER_NEAR_LOCK_HOURS", "48")),
     min_leg_win=float(os.getenv("PAPER_MIN_LEG_WIN", "57.7")),
+    # Underdog pays 3.5x on two standard picks: break-even 53.45% per pick.
+    platform_min_leg_win={
+        "underdog": float(os.getenv("PAPER_MIN_LEG_WIN_UNDERDOG", "54")),
+    },
     min_leg_books=int(os.getenv("PAPER_MIN_LEG_BOOKS", "3")),
     max_leg_dispersion=float(os.getenv("PAPER_MAX_LEG_DISPERSION", "4")),
     require_line_stability=os.getenv("PAPER_REQUIRE_LINE_STABILITY", "false").lower()
@@ -140,6 +144,12 @@ LIVE_ENTRY_POLICY = PaperPolicy(
     daily_loss_stop=PAPER_POLICY.daily_loss_stop,
     max_open_entries=int(os.getenv("LIVE_MAX_OPEN_ENTRIES", "1")),
     min_leg_win=float(os.getenv("LIVE_MIN_LEG_WIN", "57")),
+    # Live keeps one floor for every app unless LIVE_MIN_LEG_WIN_UNDERDOG is set.
+    platform_min_leg_win={
+        "underdog": float(
+            os.getenv("LIVE_MIN_LEG_WIN_UNDERDOG", os.getenv("LIVE_MIN_LEG_WIN", "57"))
+        ),
+    },
     min_leg_books=int(os.getenv("LIVE_MIN_LEG_BOOKS", "3")),
     max_leg_dispersion=float(os.getenv("LIVE_MAX_LEG_DISPERSION", "3")),
     require_line_stability=os.getenv("LIVE_REQUIRE_LINE_STABILITY", "true").lower()
@@ -729,15 +739,18 @@ BREAKEVEN = {
         "5_flex": 54.34,
         "6_flex": 54.34,
         "4_power": 56.23,
+        "3_power": 55.03,
         "2_power": 57.74,
         "default": 54.34,
     },
     "underdog": {
-        "5_leg": 52.38,
-        "4_leg": 53.57,
-        "3_leg": 55.56,
-        "2_leg": 60.00,
-        "default": 52.38,
+        # Standard picks, all must hit, read in the app 2026-12-09:
+        # 2 picks 3.5x, 3 picks 6.5x, 4 picks 12x, 5 picks 20x.
+        "2_leg": 53.45,
+        "3_leg": 53.58,
+        "4_leg": 53.73,
+        "5_leg": 54.93,
+        "default": 53.45,
     },
     "dabble": {
         # Live All-In 2-leg baseMultiplier is 3.0 → per-leg BE ≈ 57.74%.
@@ -3119,7 +3132,9 @@ def _prepare_created_entry(entry: dict[str, Any]) -> dict[str, Any]:
         if LIVE_EXCELLENT_ONLY and prepared.get("tier") != "excellent":
             return prepared
         prepared["stake"] = LIVE_STAKE
-        prepared["potential_payout"] = round(LIVE_STAKE * 3, 2)
+        prepared["potential_payout"] = round(
+            LIVE_STAKE * float(prepared.get("payout_multiplier") or 3), 2
+        )
         prepared["execution_shadow"] = EXECUTION_SHADOW_MODE
         prepared["execution_mode"] = "live"
     else:
@@ -3384,7 +3399,7 @@ async def run_paper_tick(sport: str) -> dict[str, Any]:
             sport=normalized_sport,
             platform="all",
             min_ev=0,
-            min_win=_entry_policy_for_mode(_effective_execution_mode()).min_leg_win,
+            min_win=_entry_policy_for_mode(_effective_execution_mode()).lowest_leg_floor(),
             min_books=_entry_policy_for_mode(_effective_execution_mode()).min_leg_books,
         )
         plays = scan.get("plays", [])

@@ -413,9 +413,9 @@ class PaperEntryTests(unittest.TestCase):
         self.assertEqual(len(result["entries"]), 1)
         self.assertEqual(len(flat["entries"]), 1)
         entry = result["entries"][0]
-        # Base 3x * 1.0 * 0.9 = 2.7x payout.
-        self.assertAlmostEqual(entry["payout_multiplier"], 2.7, places=3)
-        self.assertAlmostEqual(entry["potential_payout"], 27.0, places=2)
+        # Underdog base 3.5x * 1.0 * 0.9 = 3.15x payout.
+        self.assertAlmostEqual(entry["payout_multiplier"], 3.15, places=3)
+        self.assertAlmostEqual(entry["potential_payout"], 31.5, places=2)
         self.assertLess(entry["expected_roi"], flat["entries"][0]["expected_roi"])
         under_leg = next(leg for leg in entry["legs"] if leg["side"] == "UNDER")
         self.assertEqual(under_leg["payout_multiplier"], 0.9)
