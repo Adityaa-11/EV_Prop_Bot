@@ -1,0 +1,813 @@
+{
+ "data": [
+  {
+   "type": "projection",
+   "id": "17590889",
+   "attributes": {
+    "adjusted_odds": true,
+    "allowed_wager_types": "under_or_over",
+    "board_time": "2026-11-28T15:50:33.442-05:00",
+    "custom_image": null,
+    "description": "LA",
+    "end_time": null,
+    "event_type": "team",
+    "flash_sale_line_score": null,
+    "game_id": "NFL_game_zqWYwDD4d482A4zBhxCIx6wY",
+    "group_key": "211191-17-NFL_game_zqWYwDD4d482A4zBhxCIx6wY-11-false",
+    "in_game": false,
+    "is_live": false,
+    "is_live_scored": true,
+    "is_promo": false,
+    "league_ppid": "NFL",
+    "line_score": 48.5,
+    "odds_type": "standard",
+    "projection_type": "Single Stat",
+    "rank": 128,
+    "refundable": true,
+    "start_time": "2026-12-03T20:15:00.000-05:00",
+    "stat_display_name": "Rec Yards",
+    "stat_type": "Receiving Yards",
+    "status": "pre_game",
+    "trending_count": 14809,
+    "tv_channel": null,
+    "updated_at": "2026-12-01T20:20:38.548-05:00"
+   },
+   "relationships": {
+    "duration": {
+     "data": {
+      "type": "duration",
+      "id": "11"
+     }
+    },
+    "game": {
+     "data": {
+      "type": "game",
+      "id": "201808"
+     }
+    },
+    "league": {
+     "data": {
+      "type": "league",
+      "id": "9"
+     }
+    },
+    "new_player": {
+     "data": {
+      "type": "new_player",
+      "id": "211191"
+     }
+    },
+    "projection_type": {
+     "data": {
+      "type": "projection_type",
+      "id": "2"
+     }
+    },
+    "score": {
+     "data": null
+    },
+    "stat_type": {
+     "data": {
+      "type": "stat_type",
+      "id": "17"
+     }
+    }
+   }
+  },
+  {
+   "type": "projection",
+   "id": "17705749",
+   "attributes": {
+    "adjusted_odds": true,
+    "allowed_wager_types": "over",
+    "board_time": "2026-12-01T14:15:57.108-05:00",
+    "custom_image": null,
+    "description": "LA",
+    "end_time": null,
+    "event_type": "team",
+    "flash_sale_line_score": null,
+    "game_id": "NFL_game_zqWYwDD4d482A4zBhxCIx6wY",
+    "group_key": "211191-17-NFL_game_zqWYwDD4d482A4zBhxCIx6wY-11-false",
+    "in_game": false,
+    "is_live": false,
+    "is_live_scored": true,
+    "is_promo": false,
+    "league_ppid": "NFL",
+    "line_score": 39.5,
+    "odds_type": "goblin",
+    "projection_type": "Single Stat",
+    "rank": 152,
+    "refundable": true,
+    "start_time": "2026-12-03T20:15:00.000-05:00",
+    "stat_display_name": "Rec Yards",
+    "stat_type": "Receiving Yards",
+    "status": "pre_game",
+    "trending_count": 998,
+    "tv_channel": null,
+    "updated_at": "2026-12-02T21:21:19.849-05:00"
+   },
+   "relationships": {
+    "duration": {
+     "data": {
+      "type": "duration",
+      "id": "11"
+     }
+    },
+    "game": {
+     "data": {
+      "type": "game",
+      "id": "201808"
+     }
+    },
+    "league": {
+     "data": {
+      "type": "league",
+      "id": "9"
+     }
+    },
+    "new_player": {
+     "data": {
+      "type": "new_player",
+      "id": "211191"
+     }
+    },
+    "projection_type": {
+     "data": {
+      "type": "projection_type",
+      "id": "2"
+     }
+    },
+    "score": {
+     "data": null
+    },
+    "stat_type": {
+     "data": {
+      "type": "stat_type",
+      "id": "17"
+     }
+    }
+   }
+  },
+  {
+   "type": "projection",
+   "id": "17591432",
+   "attributes": {
+    "adjusted_odds": true,
+    "allowed_wager_types": "over",
+    "board_time": "2026-11-28T16:10:33.624-05:00",
+    "custom_image": null,
+    "description": "LA",
+    "end_time": null,
+    "event_type": "team",
+    "flash_sale_line_score": null,
+    "game_id": "NFL_game_zqWYwDD4d482A4zBhxCIx6wY",
+    "group_key": "211191-17-NFL_game_zqWYwDD4d482A4zBhxCIx6wY-11-false",
+    "in_game": false,
+    "is_live": false,
+    "is_live_scored": true,
+    "is_promo": false,
+    "league_ppid": "NFL",
+    "line_score": 127.5,
+    "odds_type": "demon",
+    "projection_type": "Single Stat",
+    "rank": 46,
+    "refundable": true,
+    "start_time": "2026-12-03T20:15:00.000-05:00",
+    "stat_display_name": "Rec Yards",
+    "stat_type": "Receiving Yards",
+    "status": "pre_game",
+    "tv_channel": null,
+    "updated_at": "2026-12-02T21:05:44.663-05:00"
+   },
+   "relationships": {
+    "duration": {
+     "data": {
+      "type": "duration",
+      "id": "11"
+     }
+    },
+    "game": {
+     "data": {
+      "type": "game",
+      "id": "201808"
+     }
+    },
+    "league": {
+     "data": {
+      "type": "league",
+      "id": "9"
+     }
+    },
+    "new_player": {
+     "data": {
+      "type": "new_player",
+      "id": "211191"
+     }
+    },
+    "projection_type": {
+     "data": {
+      "type": "projection_type",
+      "id": "2"
+     }
+    },
+    "score": {
+     "data": null
+    },
+    "stat_type": {
+     "data": {
+      "type": "stat_type",
+      "id": "17"
+     }
+    }
+   }
+  },
+  {
+   "type": "projection",
+   "id": "17657957",
+   "attributes": {
+    "adjusted_odds": false,
+    "allowed_wager_types": "over",
+    "board_time": "2026-11-04T13:22:00.000-05:00",
+    "custom_image": null,
+    "description": "TEN",
+    "end_time": null,
+    "event_type": "team",
+    "flash_sale_line_score": null,
+    "game_id": "NFL_game_DxXE8KzrAnQ9J6pJAfBc4MSZ",
+    "group_key": "336578-17-NFL_game_DxXE8KzrAnQ9J6pJAfBc4MSZ-11-false",
+    "in_game": false,
+    "is_live": false,
+    "is_live_scored": true,
+    "is_promo": false,
+    "league_ppid": "NFL",
+    "line_score": 51.5,
+    "odds_type": "standard",
+    "projection_type": "Single Stat",
+    "rank": 851,
+    "refundable": true,
+    "start_time": "2026-12-06T13:00:00.000-05:00",
+    "stat_display_name": "Rec Yards",
+    "stat_type": "Receiving Yards",
+    "status": "pre_game",
+    "trending_count": 1886,
+    "tv_channel": null,
+    "updated_at": "2026-12-01T20:32:58.942-05:00"
+   },
+   "relationships": {
+    "duration": {
+     "data": {
+      "type": "duration",
+      "id": "11"
+     }
+    },
+    "game": {
+     "data": {
+      "type": "game",
+      "id": "201952"
+     }
+    },
+    "league": {
+     "data": {
+      "type": "league",
+      "id": "9"
+     }
+    },
+    "new_player": {
+     "data": {
+      "type": "new_player",
+      "id": "336578"
+     }
+    },
+    "projection_type": {
+     "data": {
+      "type": "projection_type",
+      "id": "2"
+     }
+    },
+    "score": {
+     "data": null
+    },
+    "stat_type": {
+     "data": {
+      "type": "stat_type",
+      "id": "17"
+     }
+    }
+   }
+  },
+  {
+   "type": "projection",
+   "id": "17657010",
+   "attributes": {
+    "adjusted_odds": false,
+    "board_time": "2026-11-04T13:22:00.000-05:00",
+    "custom_image": null,
+    "description": "WAS",
+    "end_time": null,
+    "event_type": "team",
+    "flash_sale_line_score": null,
+    "game_id": "NFL_game_DxXE8KzrAnQ9J6pJAfBc4MSZ",
+    "group_key": "210676-17-NFL_game_DxXE8KzrAnQ9J6pJAfBc4MSZ-11-false",
+    "in_game": false,
+    "is_live": false,
+    "is_live_scored": true,
+    "is_promo": false,
+    "league_ppid": "NFL",
+    "line_score": 17.5,
+    "odds_type": "standard",
+    "projection_type": "Single Stat",
+    "rank": 964,
+    "refundable": true,
+    "start_time": "2026-12-06T13:00:00.000-05:00",
+    "stat_display_name": "Rec Yards",
+    "stat_type": "Receiving Yards",
+    "status": "pre_game",
+    "tv_channel": null,
+    "updated_at": "2026-11-30T13:23:48.402-05:00"
+   },
+   "relationships": {
+    "duration": {
+     "data": {
+      "type": "duration",
+      "id": "11"
+     }
+    },
+    "game": {
+     "data": {
+      "type": "game",
+      "id": "201952"
+     }
+    },
+    "league": {
+     "data": {
+      "type": "league",
+      "id": "9"
+     }
+    },
+    "new_player": {
+     "data": {
+      "type": "new_player",
+      "id": "210676"
+     }
+    },
+    "projection_type": {
+     "data": {
+      "type": "projection_type",
+      "id": "2"
+     }
+    },
+    "score": {
+     "data": null
+    },
+    "stat_type": {
+     "data": {
+      "type": "stat_type",
+      "id": "17"
+     }
+    }
+   }
+  },
+  {
+   "type": "projection",
+   "id": "17707500",
+   "attributes": {
+    "adjusted_odds": true,
+    "allowed_wager_types": "under_or_over",
+    "board_time": "2026-12-01T15:30:00.000-05:00",
+    "custom_image": null,
+    "description": "LA",
+    "discount_name": "taco",
+    "discount_percentage": 35,
+    "end_time": "2026-12-03T20:15:00.000-05:00",
+    "event_type": "team",
+    "flash_sale_line_score": 39.5,
+    "game_id": "NFL_game_zqWYwDD4d482A4zBhxCIx6wY",
+    "group_key": "320186-15-NFL_game_zqWYwDD4d482A4zBhxCIx6wY-11-true",
+    "in_game": false,
+    "is_live": false,
+    "is_live_scored": true,
+    "is_promo": true,
+    "line_score": 61.5,
+    "odds_type": "standard",
+    "projection_type": "Single Stat",
+    "rank": 1,
+    "refundable": true,
+    "start_time": "2026-12-03T20:15:00.000-05:00",
+    "stat_display_name": "Rush Yards",
+    "stat_type": "Rush Yards",
+    "status": "pre_game",
+    "trending_count": 87671,
+    "tv_channel": null,
+    "updated_at": "2026-12-01T15:09:32.704-05:00"
+   },
+   "relationships": {
+    "duration": {
+     "data": {
+      "type": "duration",
+      "id": "11"
+     }
+    },
+    "game": {
+     "data": {
+      "type": "game",
+      "id": "201808"
+     }
+    },
+    "league": {
+     "data": {
+      "type": "league",
+      "id": "9"
+     }
+    },
+    "new_player": {
+     "data": {
+      "type": "new_player",
+      "id": "320186"
+     }
+    },
+    "projection_type": {
+     "data": {
+      "type": "projection_type",
+      "id": "2"
+     }
+    },
+    "score": {
+     "data": null
+    },
+    "stat_type": {
+     "data": {
+      "type": "stat_type",
+      "id": "15"
+     }
+    }
+   }
+  },
+  {
+   "type": "projection",
+   "id": "17665343",
+   "attributes": {
+    "adjusted_odds": true,
+    "allowed_wager_types": "under_or_over",
+    "board_time": "2026-11-30T16:56:38.037-05:00",
+    "custom_image": null,
+    "description": "LA",
+    "end_time": null,
+    "event_type": "team",
+    "flash_sale_line_score": null,
+    "game_id": "NFL_game_zqWYwDD4d482A4zBhxCIx6wY",
+    "group_key": "320186-15-NFL_game_zqWYwDD4d482A4zBhxCIx6wY-11-false",
+    "in_game": false,
+    "is_live": false,
+    "is_live_scored": true,
+    "is_promo": false,
+    "league_ppid": "NFL",
+    "line_score": 61.5,
+    "odds_type": "standard",
+    "projection_type": "Single Stat",
+    "rank": 95,
+    "refundable": true,
+    "start_time": "2026-12-03T20:15:00.000-05:00",
+    "stat_display_name": "Rush Yards",
+    "stat_type": "Rush Yards",
+    "status": "pre_game",
+    "trending_count": 8893,
+    "tv_channel": null,
+    "updated_at": "2026-12-02T12:23:44.273-05:00"
+   },
+   "relationships": {
+    "duration": {
+     "data": {
+      "type": "duration",
+      "id": "11"
+     }
+    },
+    "game": {
+     "data": {
+      "type": "game",
+      "id": "201808"
+     }
+    },
+    "league": {
+     "data": {
+      "type": "league",
+      "id": "9"
+     }
+    },
+    "new_player": {
+     "data": {
+      "type": "new_player",
+      "id": "320186"
+     }
+    },
+    "projection_type": {
+     "data": {
+      "type": "projection_type",
+      "id": "2"
+     }
+    },
+    "score": {
+     "data": null
+    },
+    "stat_type": {
+     "data": {
+      "type": "stat_type",
+      "id": "15"
+     }
+    }
+   }
+  },
+  {
+   "type": "projection",
+   "id": "17680722",
+   "attributes": {
+    "adjusted_odds": false,
+    "allowed_wager_types": "over",
+    "board_time": "2026-11-01T19:56:00.000-05:00",
+    "custom_image": null,
+    "description": "LA/KC",
+    "end_time": null,
+    "event_type": "combo",
+    "flash_sale_line_score": null,
+    "game_id": "NFL_game_zqWYwDD4d482A4zBhxCIx6wY",
+    "group_key": "370410-457-NFL_game_zqWYwDD4d482A4zBhxCIx6wY-11-false",
+    "in_game": false,
+    "is_live": false,
+    "is_live_scored": true,
+    "is_promo": false,
+    "league_ppid": "NFL",
+    "line_score": 457.5,
+    "odds_type": "standard",
+    "projection_type": "Single Stat",
+    "rank": 5,
+    "refundable": true,
+    "start_time": "2026-12-03T20:15:00.000-05:00",
+    "stat_display_name": "Pass Yards (Combo)",
+    "stat_type": "Pass Yards (Combo)",
+    "status": "pre_game",
+    "trending_count": 558,
+    "tv_channel": null,
+    "updated_at": "2026-12-02T10:02:21.061-05:00"
+   },
+   "relationships": {
+    "duration": {
+     "data": {
+      "type": "duration",
+      "id": "11"
+     }
+    },
+    "game": {
+     "data": {
+      "type": "game",
+      "id": "201808"
+     }
+    },
+    "league": {
+     "data": {
+      "type": "league",
+      "id": "9"
+     }
+    },
+    "new_player": {
+     "data": {
+      "type": "new_player",
+      "id": "370410"
+     }
+    },
+    "projection_type": {
+     "data": {
+      "type": "projection_type",
+      "id": "2"
+     }
+    },
+    "score": {
+     "data": null
+    },
+    "stat_type": {
+     "data": {
+      "type": "stat_type",
+      "id": "457"
+     }
+    }
+   }
+  }
+ ],
+ "included": [
+  {
+   "type": "projection_type",
+   "id": "2",
+   "attributes": {
+    "name": "Single Stat"
+   }
+  },
+  {
+   "type": "new_player",
+   "id": "211191",
+   "attributes": {
+    "combo": false,
+    "display_name": "",
+    "jersey_number": "87",
+    "league": "NFL",
+    "league_id": 9,
+    "market": "Kansas City",
+    "name": "Travis Kelce",
+    "position": "TE",
+    "ppid": "NFL_player_QnATtmVHrUl396jhZH2zhCuW",
+    "team": "KC",
+    "team_name": "Chiefs"
+   }
+  },
+  {
+   "type": "duration",
+   "id": "11",
+   "attributes": {
+    "name": "Full"
+   }
+  },
+  {
+   "type": "league",
+   "id": "9",
+   "attributes": {
+    "active": true,
+    "f2p_enabled": true,
+    "has_live_projections": false,
+    "icon": "football",
+    "last_five_games_enabled": true,
+    "league_icon_id": 30,
+    "name": "NFL",
+    "parent_id": null,
+    "parent_name": null,
+    "player_headshot_fallback": null,
+    "projections_count": 0,
+    "rank": 4,
+    "show_trending": true
+   }
+  },
+  {
+   "type": "stat_type",
+   "id": "457",
+   "attributes": {
+    "lfg_ignored_leagues": [
+     9,
+     25,
+     35,
+     152,
+     245,
+     163,
+     263,
+     15,
+     150,
+     153,
+     184
+    ],
+    "name": "Pass Yards (Combo)",
+    "rank": 14
+   }
+  },
+  {
+   "type": "game",
+   "id": "201952",
+   "attributes": {
+    "created_at": "2026-11-05T00:11:08.562-05:00",
+    "end_time": null,
+    "external_game_id": "NFL_game_DxXE8KzrAnQ9J6pJAfBc4MSZ",
+    "is_live": false,
+    "metadata": {
+     "game_id": "NFL_game_DxXE8KzrAnQ9J6pJAfBc4MSZ",
+     "game_info": {
+      "teams": {
+       "away": {
+        "abbreviation": "WAS"
+       },
+       "home": {
+        "abbreviation": "TEN"
+       }
+      }
+     },
+     "league_name": "NFL",
+     "status": "scheduled"
+    },
+    "start_time": "2026-12-06T13:00:00.000-05:00",
+    "status": "scheduled",
+    "updated_at": "2026-11-30T06:11:00.511-05:00"
+   }
+  },
+  {
+   "type": "stat_type",
+   "id": "15",
+   "attributes": {
+    "lfg_ignored_leagues": [],
+    "name": "Rush Yards",
+    "rank": 1
+   }
+  },
+  {
+   "type": "game",
+   "id": "201808",
+   "attributes": {
+    "created_at": "2026-11-04T06:11:00.699-05:00",
+    "end_time": null,
+    "external_game_id": "NFL_game_zqWYwDD4d482A4zBhxCIx6wY",
+    "is_live": false,
+    "metadata": {
+     "game_id": "NFL_game_zqWYwDD4d482A4zBhxCIx6wY",
+     "game_info": {
+      "teams": {
+       "away": {
+        "abbreviation": "KC"
+       },
+       "home": {
+        "abbreviation": "LA"
+       }
+      }
+     },
+     "league_name": "NFL",
+     "status": "scheduled"
+    },
+    "start_time": "2026-12-03T20:15:00.000-05:00",
+    "status": "scheduled",
+    "updated_at": "2026-11-30T06:11:00.503-05:00"
+   }
+  },
+  {
+   "type": "new_player",
+   "id": "336578",
+   "attributes": {
+    "combo": false,
+    "display_name": "Stefon Diggs",
+    "jersey_number": "3",
+    "league": "NFL",
+    "league_id": 9,
+    "market": "Washington",
+    "name": "Stefon Diggs",
+    "position": "WR",
+    "ppid": "NFL_player_Pz4Oio4XcXK85Y49HoM2IMvO",
+    "team": "WAS",
+    "team_name": "Commanders"
+   }
+  },
+  {
+   "type": "new_player",
+   "id": "370410",
+   "attributes": {
+    "combo": true,
+    "display_name": "Patrick Mahomes + Matthew Stafford",
+    "jersey_number": "15 + 9",
+    "league": "NFL",
+    "league_id": 9,
+    "market": null,
+    "name": "Patrick Mahomes + Matthew Stafford",
+    "position": "QB",
+    "ppid": "CMBO_group_CFECyT9nBOZBpBLIR3U2G6cT",
+    "team": "KC/LA",
+    "team_name": "Chiefs/Rams"
+   }
+  },
+  {
+   "type": "stat_type",
+   "id": "17",
+   "attributes": {
+    "lfg_ignored_leagues": [],
+    "name": "Receiving Yards",
+    "rank": 1
+   }
+  },
+  {
+   "type": "new_player",
+   "id": "320186",
+   "attributes": {
+    "combo": false,
+    "display_name": "Kenneth Walker III",
+    "jersey_number": "9",
+    "league": "NFL",
+    "league_id": 9,
+    "market": "Kansas City",
+    "name": "Kenneth Walker III",
+    "position": "RB",
+    "ppid": "NFL_player_qExdwnwGDOECgv0FfvE1HfY",
+    "team": "KC",
+    "team_name": "Chiefs"
+   }
+  },
+  {
+   "type": "new_player",
+   "id": "210676",
+   "attributes": {
+    "combo": false,
+    "display_name": "",
+    "jersey_number": "20",
+    "league": "NFL",
+    "league_id": 9,
+    "market": "Tennessee",
+    "name": "Tony Pollard",
+    "position": "RB",
+    "ppid": "NFL_player_rQwFqzeAArT2DKqD4OSVI8oO",
+    "team": "TEN",
+    "team_name": "Titans"
+   }
+  }
+ ],
+ "meta": {
+  "current_page": 1,
+  "total_pages": 1
+ }
+}
