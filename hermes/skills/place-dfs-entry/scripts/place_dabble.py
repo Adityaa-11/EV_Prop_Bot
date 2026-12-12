@@ -464,6 +464,40 @@ def shadow_builds_slip() -> bool:
     return os.getenv("DABBLE_SHADOW_BUILD_SLIP", "false").lower() in {"1", "true", "yes"}
 
 
+VIEW_SLIP_PATTERN = re.compile(r"^View \d+ Picks?$")
+
+
+def open_slip(driver: Any) -> bool:
+    """Hide the keyboard and open the slip ("View 2 Picks" in the bottom bar).
+
+    Seen on the OPPO 2026-12-12: after tapping picks the slip stays closed and
+    the keyboard covers the bar, so reading the page found no slip at all.
+    Taps only an element whose whole label is "View N Picks".
+    """
+    from appium.webdriver.common.appiumby import AppiumBy
+
+    ensure_dabble_front(driver)
+    try:
+        driver.hide_keyboard()
+        time.sleep(0.8)
+    except Exception:
+        pass
+    for attribute in ("description", "text"):
+        try:
+            element = driver.find_element(
+                AppiumBy.ANDROID_UIAUTOMATOR, f'new UiSelector().{attribute}StartsWith("View ")'
+            )
+        except Exception:
+            continue
+        label = (element.get_attribute("content-desc") or element.text or "").strip()
+        if VIEW_SLIP_PATTERN.match(label):
+            element.click()
+            time.sleep(2.0)
+            dismiss_noise(driver)
+            return True
+    return False
+
+
 def clear_slip(driver: Any) -> bool:
     ensure_dabble_front(driver)
     return wait_click_text(driver, CLEAR_LABELS, timeout=2)
@@ -523,6 +557,10 @@ def main() -> int:
         if missing:
             shot = screenshot_driver(driver, entry_id, "missing")
             return fail(f"players_not_found:{','.join(missing)}", screenshot=shot)
+        if not open_slip(driver):
+            shot = screenshot_driver(driver, entry_id, "slip-closed")
+            clear_slip(driver)
+            return fail("slip_not_opened", screenshot=shot)
 
         check = slip_check(driver, entry)
         if shadow:

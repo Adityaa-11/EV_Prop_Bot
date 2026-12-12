@@ -196,3 +196,44 @@ class LabelOnPageTests(unittest.TestCase):
                 mock.patch.object(place_dabble.time, "sleep", lambda _s: None):
             self.assertFalse(place_dabble.wait_click_text(driver, ("Skip", "Allow"), timeout=0))
         clicker.assert_not_called()
+
+
+class OpenSlipLabelTests(unittest.TestCase):
+    def test_only_the_view_picks_bar_matches(self):
+        pattern = place_dabble.VIEW_SLIP_PATTERN
+        self.assertTrue(pattern.match("View 2 Picks"))
+        self.assertTrue(pattern.match("View 1 Pick"))
+        self.assertFalse(pattern.match("View Fixture"))
+        self.assertFalse(pattern.match("View 2 Picks and Place Entry"))
+
+
+class DabbleSlipPayoutTests(unittest.TestCase):
+    """Text of the real Dabble slip read on the OPPO, 2026-12-12."""
+
+    SLIP = (
+        "$35.00\nDeposit Funds\nPicks\nPending\nResulted\n"
+        "TENNESSEE TITANS @ DETROIT LIONS\nJared Goff (DET-QB)\n283.5 Passing Yds\nLess\nMore\n"
+        "KANSAS CITY CHIEFS @ CINCINNATI BENGALS\nJoe Burrow (CIN-QB)\n274.5 Passing Yds\nLess\nMore\n"
+        "Payout\nAll-In\nHit 2 of 2 picks\n2 wins\n3x\n$ 0.00\nPayout\nTBC\nClear\nPlace Entry"
+    )
+    ENTRY = {
+        "stake": 1.0,
+        "payout_multiplier": 3.0,
+        "legs": [
+            {"player_name": "Jared Goff", "side": "OVER", "line": 283.5, "stat_type": "Passing Yds"},
+            {"player_name": "Joe Burrow", "side": "OVER", "line": 274.5, "stat_type": "Passing Yds"},
+        ],
+    }
+
+    def test_reads_three_x_from_the_all_in_row(self):
+        from slip_checks import read_payout_multiplier
+        self.assertEqual(read_payout_multiplier(self.SLIP, "dabble"), 3.0)
+
+    def test_partial_hit_row_is_not_the_payout(self):
+        from slip_checks import read_payout_multiplier
+        self.assertIsNone(read_payout_multiplier("All-In\nHit 2 of 3 picks\n2 wins\n1.5x", "dabble"))
+
+    def test_real_slip_passes_the_full_check(self):
+        from slip_checks import check_slip
+        result = check_slip(self.ENTRY, self.SLIP, "dabble")
+        self.assertTrue(result["ok"], result)

@@ -51,6 +51,10 @@ PAYOUT_PATTERNS = {
         r"\b([\d,]+(?:\.\d+)?)\s*x\s*\n?\s*Power\s*Play\b",
     ),
     "dabble": (
+        # Seen on the OPPO 2026-12-12: "Payout / All-In / Hit 2 of 2 picks /
+        # 2 wins / 3x". Only an all-must-hit row (N of N, N wins) counts.
+        r"\bAll[- ]?In\s+Hit\s+(?P<n>\d+)\s+of\s+(?P=n)\s+picks?\s+(?P=n)\s+wins?\s+"
+        r"(?P<mult>[\d,]+(?:\.\d+)?)\s*x\b",
         r"\bAll[- ]?In\b[^\n]{0,40}?([\d,]+(?:\.\d+)?)\s*x\b",
         r"\b([\d,]+(?:\.\d+)?)\s*x\s*(?:payout|multiplier)\b",
         r"\b(?:payout|multiplier)\b[^\d\n]{0,20}([\d,]+(?:\.\d+)?)\s*x\b",
@@ -198,7 +202,7 @@ def read_payout_multiplier(region: str, platform: str, stake: float | None = Non
     for pattern in PAYOUT_PATTERNS.get(platform, ()):
         match = re.search(pattern, region, re.I)
         if match:
-            value = _number(match.group(1))
+            value = _number(match.groupdict().get("mult") or match.group(1))
             if value is not None and value > 1:
                 return value
     if stake and stake > 0:

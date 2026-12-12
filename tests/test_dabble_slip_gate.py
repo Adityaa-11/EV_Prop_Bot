@@ -63,7 +63,7 @@ class FakeDriver:
 @unittest.skipUnless(place_dabble is not None, "Playwright is not installed")
 class DabbleSlipGateTests(unittest.TestCase):
     def run_placer(self, source, *, shadow, extra_env=None):
-        calls = {"select": [], "stake": 0, "submit": 0, "clear": 0}
+        calls = {"select": [], "stake": 0, "submit": 0, "clear": 0, "open": 0}
 
         def fake_select(driver, legs, *, verify_only):
             calls["select"].append(verify_only)
@@ -94,6 +94,8 @@ class DabbleSlipGateTests(unittest.TestCase):
             ), patch.object(place_dabble, "set_stake", count("stake")), patch.object(
                 place_dabble, "click_submit", count("submit")
             ), patch.object(place_dabble, "clear_slip", count("clear")), patch.object(
+                place_dabble, "open_slip", count("open")
+            ), patch.object(
                 place_dabble.time, "sleep"
             ), contextlib.redirect_stdout(output):
                 place_dabble.main()
