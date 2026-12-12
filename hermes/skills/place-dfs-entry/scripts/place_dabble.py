@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -29,6 +30,13 @@ from slip_checks import check_slip, describe, visible_text_from_xml
 
 from dabble_android import (
     APPIUM_SERVER_URL,
+    MARKET_INFO_ID,
+    MARKET_LESS_ID,
+    MARKET_MORE_ID,
+    PLAY_TAB_DESCRIPTION,
+    SEARCH_BAR_LABELS,
+    SEARCH_INPUT_ID,
+    SEARCH_NAV_ID,
     DABBLE_PACKAGE,
     DISMISS_DESCRIPTIONS,
     DISMISS_LABELS,
@@ -119,6 +127,9 @@ def _click_label(driver: Any, label: str) -> bool:
         f'new UiSelector().text("{escaped}")',
         f'new UiSelector().clickable(true).textContains("{escaped}")',
         f'new UiSelector().textContains("{escaped}")',
+        # Dabble names most controls by content-desc, e.g. "More, 1.1x".
+        f'new UiSelector().clickable(true).description("{escaped}")',
+        f'new UiSelector().clickable(true).descriptionStartsWith("{escaped},")',
     )
     return any(_click_ui_selector(driver, selector) for selector in selectors)
 
@@ -132,17 +143,27 @@ def _click_description(driver: Any, description: str) -> bool:
     return any(_click_ui_selector(driver, selector) for selector in selectors)
 
 
+def label_on_page(page: str, label: str) -> bool:
+    """True when a text or content-desc value holds `label` as whole words."""
+    pattern = r'(?:text|content-desc)="[^"]*(?<![A-Za-z])%s(?![A-Za-z])' % re.escape(label)
+    return re.search(pattern, page or "", flags=re.IGNORECASE) is not None
+
+
 def wait_click_text(driver: Any, labels: tuple[str, ...] | list[str], timeout: float = 4.0) -> bool:
+    """Tap the first label that is on screen. One page read per round.
+
+    Reading Dabble's page takes about 5 s, so labels that are not on the page
+    are skipped without asking the phone again.
+    """
     deadline = time.time() + timeout
-    while time.time() < deadline:
+    while True:
         page = _page_text(driver)
         for label in labels:
-            if label.lower() not in page.lower() and not _has_text(driver, label):
-                continue
-            if _click_label(driver, label):
+            if label_on_page(page, label) and _click_label(driver, label):
                 return True
+        if time.time() >= deadline:
+            return False
         time.sleep(0.3)
-    return False
 
 
 def _has_text(driver: Any, label: str) -> bool:
@@ -175,24 +196,37 @@ def _press_back(driver: Any) -> bool:
 
 
 def dismiss_noise(driver: Any) -> None:
-    """Clear referral, rating, permission, and what's-new sheets. Never taps Submit."""
+    """Clear referral, rating, permission, and what's-new sheets. Never taps Submit.
+
+    One page read per pass (about 5 s on Dabble). Only labels that are on that
+    page are tapped, so a clean screen costs one read and nothing else.
+    """
     backed = False
-    for _ in range(6):
+    for _ in range(4):
         # Never let "Allow" or "Close" land on a system dialog or another app.
         ensure_dabble_front(driver)
+        page = _page_text(driver)
+        # On Dabble's search screen "Close" and "dismiss" belong to the search
+        # bar itself. Tapping them closed our own search (search_unavailable).
+        on_search = SEARCH_INPUT_ID in page
         clicked = False
-        if wait_click_text(driver, DISMISS_LABELS, timeout=1.2):
-            clicked = True
-        else:
+        for label in DISMISS_LABELS:
+            if on_search and label in SEARCH_BAR_LABELS:
+                continue
+            if label_on_page(page, label) and _click_label(driver, label):
+                clicked = True
+                break
+        if not clicked and not on_search:
             for description in DISMISS_DESCRIPTIONS:
-                if _click_description(driver, description):
+                if label_on_page(page, description) and _click_description(driver, description):
                     clicked = True
                     break
-        page = _page_text(driver)
-        if overlay_detected(page):
-            if wait_click_text(driver, OVERLAY_ONLY_DISMISS_LABELS, timeout=0.8):
-                clicked = True
-            elif not clicked and not backed:
+        if not clicked and overlay_detected(page):
+            for label in OVERLAY_ONLY_DISMISS_LABELS:
+                if label_on_page(page, label) and _click_label(driver, label):
+                    clicked = True
+                    break
+            if not clicked and not backed:
                 text = page.lower()
                 if not any(marker in text for marker in LOGIN_MARKERS):
                     clicked = _press_back(driver)
@@ -209,20 +243,64 @@ def ensure_logged_in(driver: Any) -> str | None:
     return None
 
 
+def _click_accessibility_id(driver: Any, value: str) -> bool:
+    from appium.webdriver.common.appiumby import AppiumBy
+
+    try:
+        driver.find_element(AppiumBy.ACCESSIBILITY_ID, value).click()
+        time.sleep(0.5)
+        return True
+    except Exception:
+        return False
+
+
+def _click_resource_id(driver: Any, resource_id: str) -> bool:
+    return _click_ui_selector(driver, f'new UiSelector().resourceId("{_escape_ui(resource_id)}")')
+
+
 def open_search(driver: Any) -> None:
+    """Dabble's player search lives on the Play tab, behind search-navItem."""
     from appium.webdriver.common.appiumby import AppiumBy
 
     dismiss_noise(driver)
     ensure_dabble_front(driver)
-    if not wait_click_text(driver, SEARCH_LABELS, timeout=3):
-        for description in SEARCH_DESCRIPTIONS:
-            if _click_description(driver, description):
-                break
+    if SEARCH_INPUT_ID in _page_text(driver):
+        return
+    _click_accessibility_id(driver, PLAY_TAB_DESCRIPTION)
+    time.sleep(1.5)
+    ensure_dabble_front(driver)
+    if not _click_resource_id(driver, SEARCH_NAV_ID):
+        if not wait_click_text(driver, SEARCH_LABELS, timeout=3):
+            for description in SEARCH_DESCRIPTIONS:
+                if _click_description(driver, description):
+                    break
+    time.sleep(1.0)
     try:
         field = driver.find_element(AppiumBy.CLASS_NAME, "android.widget.EditText")
         field.click()
     except Exception:
         pass
+
+
+def open_player(driver: Any, player: str) -> bool:
+    """Search results list players only. Tap the player to see lines and sides.
+
+    A result works like a toggle: tapping an already open player closes its
+    lines. So check for market rows after the tap, and tap once more if none.
+    """
+    ensure_dabble_front(driver)
+    escaped = _escape_ui(player.strip())
+    selectors = (
+        f'new UiSelector().clickable(true).descriptionStartsWith("{escaped},")',
+        f'new UiSelector().clickable(true).descriptionStartsWith("{escaped}")',
+    )
+    for _attempt in range(2):
+        if not any(_click_ui_selector(driver, selector) for selector in selectors):
+            return False
+        time.sleep(2.0)
+        if MARKET_INFO_ID in _page_text(driver):
+            return True
+    return False
 
 
 def type_search(driver: Any, query: str) -> None:
@@ -252,9 +330,63 @@ def find_player_source(driver: Any, player: str, line: float, stat_hint: str | N
     return None
 
 
-def tap_side(driver: Any, side: str) -> bool:
-    labels = OVER_LABELS if side == "over" else UNDER_LABELS
-    return wait_click_text(driver, labels, timeout=4)
+def _bounds(element: Any) -> tuple[int, int, int, int] | None:
+    try:
+        raw = element.get_attribute("bounds") or ""
+    except Exception:
+        return None
+    nums = [int(n) for n in re.findall(r"-?\d+", raw)]
+    return (nums[0], nums[1], nums[2], nums[3]) if len(nums) == 4 else None
+
+
+def market_row_matches(description: str, line: float, stat_hint: str | None) -> bool:
+    """`283.5 Passing Yds. Show alternate lines` matches line 283.5, 'Passing Yds'."""
+    text = description or ""
+    if not line_in_text(text, line):
+        return False
+    tokens = [token for token in (stat_hint or "").lower().split() if len(token) > 3]
+    return not tokens or any(token in text.lower() for token in tokens[:2])
+
+
+def pick_side_button(rows: list[tuple[str, tuple[int, int, int, int] | None]],
+                     buttons: list[tuple[Any, tuple[int, int, int, int] | None]],
+                     line: float, stat_hint: str | None) -> Any | None:
+    """Return the side button on the same row as the one matching market.
+
+    None when no market matches or more than one does, so we never guess.
+    """
+    matches = [box for desc, box in rows if box and market_row_matches(desc, line, stat_hint)]
+    if len(matches) != 1:
+        return None
+    top, bottom = matches[0][1], matches[0][3]
+    for button, box in buttons:
+        if box and top <= (box[1] + box[3]) / 2 <= bottom:
+            return button
+    return None
+
+
+def tap_side(driver: Any, side: str, line: float, stat_hint: str | None) -> bool:
+    from appium.webdriver.common.appiumby import AppiumBy
+
+    ensure_dabble_front(driver)
+    side_id = MARKET_MORE_ID if side == "over" else MARKET_LESS_ID
+    try:
+        infos = driver.find_elements(
+            AppiumBy.ANDROID_UIAUTOMATOR, f'new UiSelector().resourceId("{MARKET_INFO_ID}")'
+        )
+        sides = driver.find_elements(
+            AppiumBy.ANDROID_UIAUTOMATOR, f'new UiSelector().resourceId("{side_id}")'
+        )
+    except Exception:
+        return False
+    rows = [(el.get_attribute("content-desc") or "", _bounds(el)) for el in infos]
+    buttons = [(el, _bounds(el)) for el in sides]
+    button = pick_side_button(rows, buttons, line, stat_hint)
+    if button is None:
+        return False
+    button.click()
+    time.sleep(0.8)
+    return True
 
 
 def set_stake(driver: Any, amount: float) -> None:
@@ -266,6 +398,8 @@ def set_stake(driver: Any, amount: float) -> None:
         fields = driver.find_elements(AppiumBy.CLASS_NAME, "android.widget.EditText")
         for field in fields:
             try:
+                if (field.get_attribute("resource-id") or "").endswith(SEARCH_INPUT_ID):
+                    continue
                 field.clear()
                 field.send_keys(stake_text)
                 time.sleep(0.4)
@@ -296,19 +430,19 @@ def select_legs(driver: Any, legs: list[dict[str, Any]], *, verify_only: bool) -
         except (TypeError, ValueError):
             errors.append(f"invalid_leg:{player}")
             continue
-        if index == 0:
-            open_search(driver)
-        dismiss_noise(driver)
+        open_search(driver)
         ensure_dabble_front(driver)
         type_search(driver, player)
+        if not open_player(driver, player):
+            errors.append(player)
+            continue
         source = find_player_source(driver, player, line, leg.get("stat_type"))
         if source is None:
             errors.append(player)
             continue
         if verify_only:
             continue
-        ensure_dabble_front(driver)
-        if not tap_side(driver, side):
+        if not tap_side(driver, side, line, leg.get("stat_type")):
             errors.append(f"{player}:{dabble_side_label(leg.get('side', ''))}")
     return errors
 
@@ -363,9 +497,10 @@ def main() -> int:
         return fail("android_hardware_gate:" + ",".join(gate.get("errors") or ["unknown"]))
 
     driver = None
-    start_run_clock()
     try:
         driver = connect_driver()
+        # Session start on the OPPO takes 20-30 s. Time the run, not the setup.
+        start_run_clock()
         driver.activate_app(DABBLE_PACKAGE)
         time.sleep(2.5)
         dismiss_noise(driver)

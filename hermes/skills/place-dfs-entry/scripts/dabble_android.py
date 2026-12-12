@@ -15,6 +15,17 @@ APPIUM_SERVER_URL = os.getenv("APPIUM_SERVER_URL", "http://127.0.0.1:4723")
 LOGIN_MARKERS = ("log in", "sign in", "create account", "sign up")
 SEARCH_LABELS = ("search", "find player", "search players")
 SEARCH_DESCRIPTIONS = ("Search", "search", "Find player")
+# Seen on the OPPO 2026-12-12: player search is Play tab -> search-navItem ->
+# EditText searchInput ("Search player or team"). Results list players only;
+# tapping one shows rows of alts-market-info ("283.5 Passing Yds. ...") with
+# alts-market-less / alts-market-more buttons on the same row.
+PLAY_TAB_DESCRIPTION = "Play"
+SEARCH_NAV_ID = "search-navItem"
+SEARCH_INPUT_ID = "searchInput"
+SEARCH_BAR_LABELS = ("Close", "Dismiss")
+MARKET_INFO_ID = "alts-market-info"
+MARKET_MORE_ID = "alts-market-more"
+MARKET_LESS_ID = "alts-market-less"
 OVER_LABELS = ("More", "Over", "Higher")
 UNDER_LABELS = ("Less", "Under", "Lower")
 SUBMIT_LABELS = ("Place entry", "Submit entry", "Confirm entry", "Place pick", "All-In")
@@ -55,8 +66,28 @@ OVERLAY_MARKERS = (
 )
 
 
+# Always on Dabble's home screen, not pop-ups. Seen on the OPPO 2026-12-12.
+# Counting them as an overlay made the placer press Back, which left Dabble.
+PERMANENT_BANNER_IDS = ("refer-a-friend-button", "priority-banner")
+
+
+def strip_permanent_banners(page_text: str) -> str:
+    """Drop the home screen's fixed banners (whole subtrees) from page source."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(page_text or "")
+    except ET.ParseError:
+        return page_text or ""
+    for parent in list(root.iter()):
+        for child in list(parent):
+            if child.get("resource-id", "") in PERMANENT_BANNER_IDS:
+                parent.remove(child)
+    return ET.tostring(root, encoding="unicode")
+
+
 def overlay_detected(page_text: str) -> bool:
-    lowered = (page_text or "").lower()
+    lowered = strip_permanent_banners(page_text).lower()
     return any(marker in lowered for marker in OVERLAY_MARKERS)
 
 
@@ -204,6 +235,9 @@ def appium_options() -> dict[str, Any]:
         "autoGrantPermissions": True,
         "newCommandTimeout": 120,
         "dontStopAppOnReset": True,
+        # Dabble's banners animate forever. Without this every lookup waits
+        # up to 10 s for an idle screen, and the run times out.
+        "waitForIdleTimeout": 0,
         # ColorOS blocks adb from writing hidden API policy. Skip that step
         # so the session can still start on this OPPO.
         "ignoreHiddenApiPolicyError": True,

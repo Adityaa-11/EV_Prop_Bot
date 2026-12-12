@@ -100,3 +100,99 @@ class ForegroundGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarketRowTests(unittest.TestCase):
+    """Rows as read from Goff's Dabble page on the OPPO, 2026-12-12."""
+
+    ROWS = [
+        ("283.5 Passing Yds. Show alternate lines", (56, 665, 368, 745)),
+        ("2.5 Rushing Yds. Show alternate lines", (56, 779, 300, 859)),
+    ]
+    MORE = [("more-pass", (528, 669, 664, 741)), ("more-rush", (528, 783, 664, 855))]
+
+    def test_taps_the_button_on_the_matching_row(self):
+        button = place_dabble.pick_side_button(self.ROWS, self.MORE, 283.5, "Passing Yds")
+        self.assertEqual(button, "more-pass")
+
+    def test_second_row(self):
+        button = place_dabble.pick_side_button(self.ROWS, self.MORE, 2.5, "Rushing Yds")
+        self.assertEqual(button, "more-rush")
+
+    def test_wrong_line_taps_nothing(self):
+        self.assertIsNone(place_dabble.pick_side_button(self.ROWS, self.MORE, 280.5, "Passing Yds"))
+
+    def test_wrong_stat_taps_nothing(self):
+        self.assertIsNone(place_dabble.pick_side_button(self.ROWS, self.MORE, 283.5, "Rushing Yds"))
+
+    def test_two_matching_rows_tap_nothing(self):
+        rows = self.ROWS + [("283.5 Passing Yds. Show alternate lines", (56, 900, 368, 980))]
+        self.assertIsNone(place_dabble.pick_side_button(rows, self.MORE, 283.5, "Passing Yds"))
+
+
+class SearchScreenDismissTests(unittest.TestCase):
+    def setUp(self):
+        place_dabble._run_deadline = None
+        patcher = mock.patch.object(place_dabble.time, "sleep", lambda _s: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_dismiss_does_not_close_our_own_search_bar(self):
+        driver = FakeDriver([DABBLE_PACKAGE])
+        page = ('<node resource-id="searchInput" text="Search player or team"/>'
+                '<node content-desc="Close"/><node content-desc="dismiss"/>')
+        with mock.patch.object(place_dabble, "_page_text", return_value=page), \
+                mock.patch.object(place_dabble, "_click_label", return_value=True) as clicker, \
+                mock.patch.object(place_dabble, "_click_description", return_value=True) as describer:
+            place_dabble.dismiss_noise(driver)
+        clicker.assert_not_called()
+        describer.assert_not_called()
+
+    def test_real_popup_label_is_tapped_once_per_pass(self):
+        driver = FakeDriver([DABBLE_PACKAGE])
+        pages = iter(['<node text="Maybe later"/>', '<node text="Feed"/>'])
+        with mock.patch.object(place_dabble, "_page_text", side_effect=lambda _d: next(pages)), \
+                mock.patch.object(place_dabble, "_click_label", return_value=True) as clicker:
+            place_dabble.dismiss_noise(driver)
+        clicker.assert_called_once_with(driver, "Maybe later")
+
+
+class PermanentBannerTests(unittest.TestCase):
+    HOME = (
+        '<hierarchy><node resource-id="priority-banner" content-desc="Score $10 to Play">'
+        '<node text="Refer a friend"/></node>'
+        '<node resource-id="refer-a-friend-button" content-desc="Refer a Friend"/>'
+        '<node content-desc="Play"/></hierarchy>'
+    )
+
+    def test_home_banner_is_not_an_overlay(self):
+        from dabble_android import overlay_detected
+        self.assertFalse(overlay_detected(self.HOME))
+
+    def test_real_referral_popup_is_still_an_overlay(self):
+        from dabble_android import overlay_detected
+        popup = self.HOME.replace("</hierarchy>", '<node text="Invite a friend and earn a bonus"/></hierarchy>')
+        self.assertTrue(overlay_detected(popup))
+
+    def test_appium_does_not_wait_for_an_idle_screen(self):
+        from dabble_android import appium_options
+        self.assertEqual(appium_options().get("waitForIdleTimeout"), 0)
+
+
+class LabelOnPageTests(unittest.TestCase):
+    def test_matches_text_and_content_desc_whole_words(self):
+        page = '<a text="Maybe later"/><b content-desc="More, 1.1x"/>'
+        self.assertTrue(place_dabble.label_on_page(page, "Maybe later"))
+        self.assertTrue(place_dabble.label_on_page(page, "More"))
+
+    def test_ok_does_not_match_inside_words(self):
+        page = '<a text="Book your picks"/><b content-desc="Look"/>'
+        self.assertFalse(place_dabble.label_on_page(page, "OK"))
+
+    def test_absent_label_costs_no_phone_lookup(self):
+        driver = FakeDriver([DABBLE_PACKAGE])
+        with mock.patch.object(place_dabble, "_page_text", return_value='<a text="Feed"/>'), \
+                mock.patch.object(place_dabble, "_click_label") as clicker, \
+                mock.patch.object(place_dabble.time, "sleep", lambda _s: None):
+            self.assertFalse(place_dabble.wait_click_text(driver, ("Skip", "Allow"), timeout=0))
+        clicker.assert_not_called()
