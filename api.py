@@ -236,6 +236,14 @@ LIVE_EXCELLENT_ONLY = os.getenv("LIVE_EXCELLENT_ONLY", "true").lower() in {
     "yes",
 }
 LIVE_STAKE = float(os.getenv("LIVE_STAKE", "1"))
+# Apps allowed into the live queue for the Mini. Anything else stays out of
+# it even when its board produces candidates. It applies in shadow too, so
+# the one live slot is not spent on an app that will never be placed.
+LIVE_PLATFORMS = frozenset(
+    name.strip().lower()
+    for name in os.getenv("LIVE_PLATFORMS", "dabble").split(",")
+    if name.strip()
+)
 EXECUTION_WORKER_ID = os.getenv("EXECUTION_WORKER_ID", "hermes-mac-mini")
 EXECUTION_CLAIM_TTL_SECONDS = int(os.getenv("EXECUTION_CLAIM_TTL_SECONDS", "900"))
 paper_scheduler: PaperScheduler | None = None
@@ -3076,6 +3084,10 @@ def _paper_capacity_payload() -> dict[str, Any]:
     }
 
 
+def live_platform_allowed(platform: str | None) -> bool:
+    return str(platform or "").lower() in LIVE_PLATFORMS
+
+
 def _effective_execution_mode() -> str:
     if EXECUTION_MODE == "live" and LIVE_EXECUTION_ENABLED:
         return "live"
@@ -3391,8 +3403,15 @@ async def run_paper_tick(sport: str) -> dict[str, Any]:
         horizon = _paper_open_horizon()
         execution_mode = _effective_execution_mode()
         entry_policy = _entry_policy_for_mode(execution_mode)
+        entry_plays = plays
+        if execution_mode == "live":
+            entry_plays = [
+                play
+                for play in plays
+                if live_platform_allowed((play.get("prop") or {}).get("platform"))
+            ]
         build = build_paper_entries(
-            plays,
+            entry_plays,
             stability_for=store.candidate_stability,
             policy=entry_policy,
             daily_staked=summary["daily_staked"],
@@ -3731,6 +3750,7 @@ async def live_dashboard(limit: int = Query(100, ge=1, le=500)):
         "mode": "live",
         "enabled": LIVE_EXECUTION_ENABLED,
         "shadow_mode": EXECUTION_SHADOW_MODE,
+        "live_platforms": sorted(LIVE_PLATFORMS),
         "stake": LIVE_STAKE,
         "summary": store.paper_summary(PAPER_POLICY.starting_bankroll),
         "entries": live_entries,
@@ -3746,11 +3766,18 @@ async def live_dashboard(limit: int = Query(100, ge=1, le=500)):
 async def hermes_execution_pending(limit: int = Query(10, ge=1, le=20)):
     if not LIVE_EXECUTION_ENABLED:
         return {"enabled": False, "shadow_mode": EXECUTION_SHADOW_MODE, "entries": []}
-    entries = store.list_pending_execution_entries(limit, claim_ttl_seconds=EXECUTION_CLAIM_TTL_SECONDS)
+    entries = [
+        entry
+        for entry in store.list_pending_execution_entries(
+            limit, claim_ttl_seconds=EXECUTION_CLAIM_TTL_SECONDS
+        )
+        if live_platform_allowed(entry.get("platform"))
+    ]
     return {
         "enabled": True,
         "shadow_mode": EXECUTION_SHADOW_MODE,
         "worker_id": EXECUTION_WORKER_ID,
+        "live_platforms": sorted(LIVE_PLATFORMS),
         "entries": entries,
     }
 

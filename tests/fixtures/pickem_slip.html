@@ -1,0 +1,163 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Pick'em board (test page)</title>
+<style>
+  body { font-family: sans-serif; display: flex; gap: 24px; }
+  .card { border: 1px solid #999; margin: 8px 0; padding: 8px; width: 420px; }
+  .row, .opts { display: flex; gap: 12px; }
+  .opt { border: 1px solid #333; padding: 6px 14px; cursor: pointer; }
+  .opt.on { background: #ddd; }
+  #slip { border: 1px solid #333; padding: 12px; width: 320px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<!--
+  A stand-in for a pick'em web board, shaped like the Underdog page read on
+  2026-12-09: pick cards with Over / Under and a multiplier, a slip headed
+  "Your picks N", "Remove all" with a confirm box, an amount field, "Max 3.5x",
+  "Flex" and a "Play" button.
+
+  Query switches:
+    ?payout=3.28   show this payout instead of the standard one
+    ?stakebug=1    the amount field jumps to 1000 whatever is typed
+    ?leftover=1    the slip opens with one old pick on it
+    ?noclear=1     with leftover: no "Remove all" button, so it cannot be cleared
+-->
+<div id="left">
+  <input id="search" placeholder="Find NBA teams, players and stats">
+  <div id="board">
+    <div class="card" data-player="Luka Doncic" data-game="LAL-UTA">
+      <div class="head"><div class="name">Luka Doncic</div><div>LAL vs UTA - Thu 10:00PM EST</div></div>
+      <div class="row">
+        <div class="line"><div>34.5</div><div>Points</div></div>
+        <div class="opts">
+          <div class="opt" data-side="Over"><div>Over</div><div>1.87x</div></div>
+          <div class="opt" data-side="Under"><div>Under</div><div>1.87x</div></div>
+        </div>
+      </div>
+    </div>
+    <div class="card" data-player="Luka Doncic" data-game="LAL-UTA">
+      <div class="head"><div class="name">Luka Doncic</div><div>LAL vs UTA - Thu 10:00PM EST</div></div>
+      <div class="row">
+        <div class="line"><div>42.5</div><div>Points + Rebounds</div></div>
+        <div class="opts">
+          <div class="opt" data-side="Over"><div>Over</div><div>1.87x</div></div>
+          <div class="opt" data-side="Under"><div>Under</div><div>1.87x</div></div>
+        </div>
+      </div>
+    </div>
+    <div class="card" data-player="Victor Wembanyama" data-game="SA-BOS">
+      <div class="head"><div class="name">Victor Wembanyama</div><div>SA @ BOS - Fri 8:00PM EST</div></div>
+      <div class="row">
+        <div class="line"><div>29.5</div><div>Points</div></div>
+        <div class="opts">
+          <div class="opt" data-side="Over"><div>Over</div><div>1.87x</div></div>
+          <div class="opt" data-side="Under"><div>Under</div><div>1.87x</div></div>
+        </div>
+      </div>
+    </div>
+    <div class="card" data-player="Michael Porter Jr." data-game="BKN-NO">
+      <div class="head"><div class="name">Michael Porter Jr.</div><div>BKN vs NO - Thu 7:30PM EST</div></div>
+      <div class="row">
+        <div class="line"><div>22.5</div><div>Pts + Rbs + Asts</div></div>
+        <div class="opts">
+          <div class="opt" data-side="Over"><div>Over</div><div>1.83x</div></div>
+          <div class="opt" data-side="Under"><div>Under</div><div>1.71x</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="slip"></div>
+
+<div id="confirm" role="dialog" hidden>
+  <div>Remove all your picks?</div>
+  <button id="cancel">Cancel</button>
+  <button id="yes">Yes, remove all</button>
+</div>
+
+<div id="result"></div>
+
+<script>
+  const params = new URLSearchParams(location.search);
+  const BASE = {2: 3.5, 3: 6.5, 4: 12, 5: 20};
+  let picks = [];
+  let amount = "";
+  if (params.get("leftover")) {
+    picks.push({player: "Old Pick", side: "Over", line: "9.5", stat: "Rebounds", game: "OLD"});
+  }
+
+  function payout() {
+    if (params.get("payout")) return params.get("payout");
+    return String(BASE[picks.length] || "");
+  }
+
+  function render() {
+    document.querySelectorAll(".opt").forEach(opt => {
+      const card = opt.closest(".card");
+      const line = card.querySelector(".line").children[0].textContent;
+      const stat = card.querySelector(".line").children[1].textContent;
+      const on = picks.some(p => p.player === card.dataset.player && p.line === line && p.stat === stat && p.side === opt.dataset.side);
+      opt.classList.toggle("on", on);
+    });
+    const slip = document.getElementById("slip");
+    if (!picks.length) {
+      slip.innerHTML = "<div>Add picks</div><div>Add picks to start playing.</div>";
+      return;
+    }
+    const rows = picks.map(p => `<div class="pick"><div>${p.player}</div><div>${p.side} ${p.line} ${p.stat}</div></div>`).join("");
+    const clear = params.get("noclear") ? "" : '<button id="removeall">Remove all</button>';
+    slip.innerHTML = `
+      <div><span>Your picks</span> <span>${picks.length}</span></div>
+      ${rows}
+      ${clear}
+      <div>Entry amount</div>
+      <div>Rewards</div><div>20% Boost Builder</div>
+      <input id="amount" placeholder="Enter amount" inputmode="decimal" value="${amount}">
+      <div>Max: $1,000</div>
+      <button id="max"><span>Max</span> <span>${payout()}x</span></button>
+      <button id="flex"><span>Flex</span></button>
+      <button id="play">Play</button>`;
+    const field = document.getElementById("amount");
+    field.addEventListener("input", () => {
+      amount = params.get("stakebug") ? "1000" : field.value;
+      if (params.get("stakebug")) field.value = "1000";
+    });
+    const removeAll = document.getElementById("removeall");
+    if (removeAll) removeAll.addEventListener("click", () => { document.getElementById("confirm").hidden = false; });
+    document.getElementById("play").addEventListener("click", () => {
+      if (!amount) return;
+      document.getElementById("result").textContent = "Entry submitted. Entry ID: FIXTURE12345";
+    });
+  }
+
+  document.querySelectorAll(".opt").forEach(opt => {
+    opt.addEventListener("click", () => {
+      const card = opt.closest(".card");
+      const line = card.querySelector(".line").children[0].textContent;
+      const stat = card.querySelector(".line").children[1].textContent;
+      picks = picks.filter(p => !(p.player === card.dataset.player && p.stat === stat));
+      picks.push({player: card.dataset.player, side: opt.dataset.side, line, stat, game: card.dataset.game});
+      render();
+    });
+  });
+  document.getElementById("cancel").addEventListener("click", () => { document.getElementById("confirm").hidden = true; });
+  document.getElementById("yes").addEventListener("click", () => {
+    picks = []; amount = "";
+    document.getElementById("confirm").hidden = true;
+    render();
+  });
+  document.getElementById("search").addEventListener("input", event => {
+    const query = event.target.value.toLowerCase();
+    document.querySelectorAll(".card").forEach(card => {
+      card.hidden = query && !card.dataset.player.toLowerCase().includes(query);
+    });
+  });
+  render();
+</script>
+</body>
+</html>

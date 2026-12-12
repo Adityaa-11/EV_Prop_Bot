@@ -11,6 +11,41 @@ from typing import Any
 
 from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeout
 
+from slip_checks import check_slip, describe
+
+# Button words per app. Underdog's web board shows Over / Under with the
+# pick's multiplier under it (read 2026-12-09). The older words stay as
+# fallbacks.
+SIDE_LABELS = {
+    "underdog": {"over": ("Over", "Higher", "More"), "under": ("Under", "Lower", "Less")},
+    "prizepicks": {"over": ("More", "Higher", "Over"), "under": ("Less", "Lower", "Under")},
+}
+# Waits are tuned for the real sites. Tests shrink them.
+WAIT_SCALE = float(os.getenv("EV_PLACER_WAIT_SCALE", "1"))
+
+
+def pause(page: Page, milliseconds: float) -> None:
+    page.wait_for_timeout(max(0.0, milliseconds * WAIT_SCALE))
+
+
+# One pick card is short. A block longer than this holds several cards.
+CARD_TEXT_LIMIT = 700
+CARD_CLIMB_LEVELS = 8
+STAT_WORDS = {
+    "pts": "points",
+    "pt": "points",
+    "rebs": "rebounds",
+    "rbs": "rebounds",
+    "reb": "rebounds",
+    "asts": "assists",
+    "ast": "assists",
+    "stls": "steals",
+    "blks": "blocks",
+    "yds": "yards",
+    "tds": "touchdowns",
+    "td": "touchdowns",
+}
+
 
 def load_entry() -> dict[str, Any]:
     return json.loads(os.environ.get("ENTRY_JSON", "{}"))
@@ -42,8 +77,9 @@ def fail(error: str, *, screenshot: Path | None = None) -> int:
     return 1
 
 
-def skip_shadow(screenshot: Path) -> int:
-    emit({"status": "skipped", "error": f"shadow_mode screenshot={screenshot}"})
+def skip_shadow(screenshot: Path, detail: str = "") -> int:
+    note = f"shadow_mode {detail}".strip()
+    emit({"status": "skipped", "error": f"{note} screenshot={screenshot}"[:500]})
     return 0
 
 
@@ -135,27 +171,69 @@ def ensure_logged_in(page: Page, platform: str) -> str | None:
     return None
 
 
-def clear_existing_slip(page: Page) -> None:
-    for label in ("Clear", "Clear all", "Remove all", "Reset"):
+def clear_existing_slip(page: Page) -> bool:
+    """Empty the slip. Underdog asks \"Remove all your picks?\" first, so answer that too."""
+    for label in ("Remove all", "Clear all", "Clear", "Reset"):
         button = page.get_by_role("button", name=re.compile(rf"^{label}$", re.I))
-        if button.count() > 0:
-            try:
-                button.first.click(timeout=2000)
-                page.wait_for_timeout(800)
-                return
-            except PlaywrightTimeout:
+        if button.count() == 0:
+            continue
+        try:
+            button.first.click(timeout=2000)
+            pause(page, 700)
+        except PlaywrightTimeout:
+            continue
+        dialog = page.get_by_role("dialog")
+        scope = dialog.last if dialog.count() > 0 else page
+        answers = ["Yes, remove all", "Yes, clear all"]
+        if dialog.count() > 0:
+            answers += ["Remove all", "Clear all", "Confirm", "Yes"]
+        for answer in answers:
+            confirm = scope.get_by_role("button", name=re.compile(rf"^{re.escape(answer)}$", re.I))
+            if confirm.count() == 0:
                 continue
+            try:
+                confirm.last.click(timeout=2000)
+                pause(page, 700)
+            except PlaywrightTimeout:
+                pass
+            break
+        return True
+    return False
+
+
+STAKE_SELECTORS = [
+    "input[name*='amount' i]",
+    "input[name*='stake' i]",
+    "input[name*='entry' i]",
+    "input[placeholder*='amount' i]",
+    "input[type='number']",
+    "input[inputmode='decimal']",
+]
+
+
+def read_entry_stake(page: Page) -> float | None:
+    """The amount now in the entry field, or None when it cannot be read."""
+    for selector in STAKE_SELECTORS:
+        field = page.locator(selector).first
+        if field.count() == 0:
+            continue
+        try:
+            raw = field.input_value(timeout=1500)
+        except Exception:  # noqa: BLE001
+            continue
+        cleaned = re.sub(r"[^0-9.]", "", raw or "")
+        if not cleaned:
+            continue
+        try:
+            return float(cleaned)
+        except ValueError:
+            continue
+    return None
 
 
 def set_entry_stake(page: Page, amount: float) -> None:
     stake_text = format_line(amount) if amount == int(amount) else f"{amount:g}"
-    selectors = [
-        "input[name*='amount' i]",
-        "input[name*='stake' i]",
-        "input[name*='entry' i]",
-        "input[type='number']",
-        "input[inputmode='decimal']",
-    ]
+    selectors = STAKE_SELECTORS
     for selector in selectors:
         field = page.locator(selector).first
         if field.count() == 0:
@@ -164,7 +242,7 @@ def set_entry_stake(page: Page, amount: float) -> None:
             field.click(timeout=1500)
             field.fill("")
             field.type(stake_text, delay=40)
-            page.wait_for_timeout(400)
+            pause(page, 400)
             return
         except PlaywrightTimeout:
             continue
@@ -173,12 +251,17 @@ def set_entry_stake(page: Page, amount: float) -> None:
         chip = page.get_by_role("button", name=re.compile(rf"^{re.escape(label)}$", re.I))
         if chip.count() > 0:
             chip.first.click(timeout=2000)
-            page.wait_for_timeout(400)
+            pause(page, 400)
             return
 
 
-def click_submit(page: Page) -> None:
-    patterns = [
+# Underdog's submit button is just "Play" (read 2026-12-09). It is matched
+# as the whole name so "Play again" or a promo does not count.
+SUBMIT_FIRST = {"underdog": [r"^\s*play\s*$"]}
+
+
+def click_submit(page: Page, platform: str = "") -> None:
+    patterns = SUBMIT_FIRST.get(platform, []) + [
         r"place entry",
         r"submit entry",
         r"submit pick",
@@ -194,7 +277,7 @@ def click_submit(page: Page) -> None:
         if candidate.count() == 0:
             candidate = button.first
         candidate.click(timeout=5000)
-        page.wait_for_timeout(2500)
+        pause(page, 2500)
         return
     raise RuntimeError("submit_button_not_found")
 
@@ -202,7 +285,8 @@ def click_submit(page: Page) -> None:
 def extract_ticket_id(page: Page, entry_id: str, platform: str) -> str:
     text = page.locator("body").inner_text(timeout=5000)
     for pattern in (
-        r"(?:entry|ticket|slip|confirmation)\s*(?:id|#)?\s*[:#]?\s*([A-Za-z0-9-]{6,})",
+        # The id marker is required. Without it "Entry amount" read as ticket "amount".
+        r"(?:entry|ticket|slip|confirmation)\s*(?:id|#|no\.?|number)\s*[:#]?\s*([A-Za-z0-9-]{6,})",
         r"#(\d{5,})",
     ):
         match = re.search(pattern, text, re.I)
@@ -239,7 +323,84 @@ def verify_submission(page: Page) -> str | None:
     return None
 
 
-def find_player_card(page: Page, player_name: str, line: float, stat_hint: str | None) -> Locator | None:
+def stat_key(text: str) -> frozenset[str]:
+    """The stat as a set of words, so "Pts + Rbs + Asts" equals "Pts + Rebs + Asts"."""
+    words = re.split(r"[^a-z0-9]+", (text or "").lower())
+    return frozenset(STAT_WORDS.get(word, word) for word in words if word)
+
+
+def stat_matches(block_text: str, stat_hint: str | None) -> bool:
+    """True when one line of the card is exactly this stat.
+
+    "Points" must not match a "Points + Rebounds" card: that is a different
+    market on the same player.
+    """
+    if not stat_hint or not stat_hint.strip():
+        return True
+    target = stat_key(stat_hint)
+    for raw in block_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if stat_key(line) == target:
+            return True
+        without_number = re.sub(r"^[\d.,]+\s*|\s*[\d.,]+$", "", line)
+        if without_number != line and stat_key(without_number) == target:
+            return True
+    return False
+
+
+def _side_counts(text: str, platform: str) -> tuple[int, int]:
+    """How many over buttons and under buttons a block of text holds."""
+    labels = SIDE_LABELS.get(platform, SIDE_LABELS["underdog"])
+
+    def count(words: tuple[str, ...]) -> int:
+        joined = "|".join(re.escape(word) for word in words)
+        pattern = re.compile(rf"^\s*(?:{joined})(?:\s+[\d.]+x)?\s*$", re.I)
+        return sum(1 for line in text.splitlines() if pattern.match(line))
+
+    return count(labels["over"]), count(labels["under"])
+
+
+def _card_from_anchor(
+    anchor: Locator,
+    line: float,
+    stat_hint: str | None,
+    platform: str,
+) -> Locator | None:
+    """Climb from the player's name to the smallest block that is the whole pick card.
+
+    A block with two over buttons holds more than one pick, so the climb
+    stops there instead of clicking the first button it finds.
+    """
+    for depth in range(1, CARD_CLIMB_LEVELS + 1):
+        block = anchor.locator(f"xpath=ancestor::*[{depth}]")
+        if block.count() == 0:
+            return None
+        try:
+            text = block.first.inner_text(timeout=1500)
+        except PlaywrightTimeout:
+            return None
+        if len(text) > CARD_TEXT_LIMIT:
+            return None
+        overs, unders = _side_counts(text, platform)
+        if overs > 1 or unders > 1:
+            return None
+        if overs + unders == 0:
+            continue
+        if not line_in_text(text, line) or not stat_matches(text, stat_hint):
+            return None
+        return block.first
+    return None
+
+
+def find_player_card(
+    page: Page,
+    player_name: str,
+    line: float,
+    stat_hint: str | None,
+    platform: str = "underdog",
+) -> Locator | None:
     names = [player_name.strip()]
     if "." in player_name:
         names.append(player_name.replace(".", ""))
@@ -252,24 +413,30 @@ def find_player_card(page: Page, player_name: str, line: float, stat_hint: str |
         seen.add(name.lower())
         hits = page.get_by_text(name, exact=False)
         for index in range(min(hits.count(), 12)):
-            anchor = hits.nth(index)
-            try:
-                container = anchor.locator("xpath=ancestor::*[self::article or self::li or self::div][1]")
-                if container.count() == 0:
-                    container = anchor.locator("xpath=..")
-                block = container.first
-                block_text = block.inner_text(timeout=1500)
-            except PlaywrightTimeout:
-                continue
-            if not line_in_text(block_text, line):
-                continue
-            if stat_hint and stat_hint.strip():
-                stat_tokens = [token for token in re.split(r"\s+", stat_hint.lower()) if len(token) > 3]
-                lowered = block_text.lower()
-                if stat_tokens and not any(token in lowered for token in stat_tokens[:2]):
-                    continue
-            return block
+            card = _card_from_anchor(hits.nth(index), line, stat_hint, platform)
+            if card is not None:
+                return card
     return None
+
+
+def search_player(page: Page, player_name: str) -> bool:
+    """Type the player into the board's search box. False when there is no box."""
+    boxes = (
+        page.get_by_placeholder(re.compile(r"find .*player|search", re.I)),
+        page.get_by_role("searchbox"),
+        page.locator("input[type='search']"),
+    )
+    for box in boxes:
+        if box.count() == 0:
+            continue
+        try:
+            box.first.click(timeout=2000)
+            box.first.fill(player_name)
+            pause(page, 1500)
+            return True
+        except PlaywrightTimeout:
+            continue
+    return False
 
 
 def select_legs(
@@ -280,8 +447,6 @@ def select_legs(
     verify_only: bool = False,
 ) -> list[str]:
     errors: list[str] = []
-    over_labels = ("More", "Higher") if platform == "prizepicks" else ("Higher", "More")
-    under_labels = ("Less", "Lower") if platform == "prizepicks" else ("Lower", "Less")
 
     for leg in legs:
         player = leg.get("player_name", "")
@@ -295,36 +460,136 @@ def select_legs(
             errors.append(f"invalid_leg:{player}")
             continue
 
-        card = find_player_card(page, player, line, leg.get("stat_type"))
+        card = find_player_card(page, player, line, leg.get("stat_type"), platform)
+        if card is None and search_player(page, player):
+            card = find_player_card(page, player, line, leg.get("stat_type"), platform)
         if card is None:
             errors.append(player)
             continue
         if verify_only:
             continue
         try:
-            click_side_button(
-                card,
-                side,
-                over_labels=over_labels,
-                under_labels=under_labels,
-            )
-            page.wait_for_timeout(900)
+            click_side_button(card, side, platform)
+            pause(page, 900)
         except RuntimeError:
             errors.append(f"{player}:{side}")
 
     return errors
 
 
-def click_side_button(container: Locator, side: str, *, over_labels: tuple[str, ...], under_labels: tuple[str, ...]) -> None:
-    labels = over_labels if side == "over" else under_labels
+def click_side_button(container: Locator, side: str, platform: str = "underdog") -> None:
+    labels = SIDE_LABELS.get(platform, SIDE_LABELS["underdog"])[side]
     for label in labels:
-        button = container.get_by_role("button", name=re.compile(rf"^{re.escape(label)}$", re.I))
+        with_price = re.compile(rf"^\s*{re.escape(label)}(\s+[\d.]+x)?\s*$", re.I)
+        button = container.get_by_role("button", name=with_price)
         if button.count() > 0:
             button.first.click(timeout=4000)
             return
-        button = container.get_by_text(re.compile(rf"^{re.escape(label)}$", re.I))
-        if button.count() > 0:
-            button.first.click(timeout=4000)
+        word = container.get_by_text(re.compile(rf"^\s*{re.escape(label)}\s*$", re.I))
+        if word.count() > 0:
+            word.first.click(timeout=4000)
             return
     joined = "|".join(labels)
     raise RuntimeError(f"side_button_not_found:{side}:{joined}")
+
+
+def select_standard_payout(page: Page, platform: str) -> None:
+    """Pick the all-must-hit payout. The entry was priced on it.
+
+    Only a button that shows a multiplier is clicked ("Max 3.5x"). A bare
+    "Max" could be a max-stake button on some app, so it is left alone.
+    """
+    if platform != "underdog":
+        return
+    choice = page.get_by_role("button", name=re.compile(r"^\s*Max\s*~?[\d.,]+x\s*$", re.I))
+    if choice.count() == 0:
+        return
+    try:
+        choice.first.click(timeout=2000)
+        pause(page, 400)
+    except PlaywrightTimeout:
+        pass
+
+
+def slip_text(page: Page) -> str:
+    return page.locator("body").inner_text(timeout=5000)
+
+
+def place_web_entry(*, platform: str, tag: str, board_url: str, profile: Path) -> int:
+    """Build the slip, check it, and submit only when every check passes.
+
+    Shadow builds the same slip, reports what the check saw, clears the slip
+    and stops. It never types a stake and never reaches Submit.
+    """
+    entry = load_entry()
+    shadow = is_shadow_mode()
+    entry_id = str(entry.get("id") or "entry")
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return fail("playwright not installed; run: pip install playwright && playwright install chromium")
+
+    legs = entry.get("legs") or []
+    if len(legs) < 2:
+        return fail("entry requires 2 legs")
+
+    profile.parent.mkdir(parents=True, exist_ok=True)
+
+    with sync_playwright() as playwright:
+        context = playwright.chromium.launch_persistent_context(**browser_launch_kwargs(profile))
+        page = context.new_page()
+        try:
+            page.goto(board_url, wait_until="domcontentloaded", timeout=90000)
+            pause(page, 3500)
+
+            auth_error = ensure_logged_in(page, platform)
+            if auth_error:
+                shot = screenshot(page, entry_id, tag, "auth")
+                return fail(auth_error, screenshot=shot)
+
+            clear_existing_slip(page)
+            missing = select_legs(page, legs, platform=platform, verify_only=False)
+            if missing:
+                shot = screenshot(page, entry_id, tag, "preflight")
+                clear_existing_slip(page)
+                return fail(f"players_not_found:{','.join(missing)}", screenshot=shot)
+
+            select_standard_payout(page, platform)
+            check = check_slip(entry, slip_text(page), platform)
+            shot = screenshot(page, entry_id, tag, "preflight")
+
+            if shadow:
+                clear_existing_slip(page)
+                return skip_shadow(shot, describe(check, with_sample=not check["ok"]))
+
+            if check["reason"] not in {"slip_ok", "payout_unreadable"}:
+                clear_existing_slip(page)
+                return fail(describe(check, with_sample=True), screenshot=shot)
+
+            stake = stake_amount(entry)
+            set_entry_stake(page, stake)
+            shown_stake = read_entry_stake(page)
+            check = check_slip(entry, slip_text(page), platform)
+            pre_shot = screenshot(page, entry_id, tag, "pre-submit")
+            if shown_stake is None or abs(shown_stake - stake) > 0.005:
+                clear_existing_slip(page)
+                return fail(f"stake_not_confirmed:shown={shown_stake}:expected={stake:g}", screenshot=pre_shot)
+            if not check["ok"]:
+                clear_existing_slip(page)
+                return fail(describe(check, with_sample=True), screenshot=pre_shot)
+
+            click_submit(page, platform)
+            post_shot = screenshot(page, entry_id, tag, "post-submit")
+
+            submit_error = verify_submission(page)
+            if submit_error:
+                return fail(submit_error, screenshot=post_shot)
+
+            ticket_id = extract_ticket_id(page, entry_id, tag)
+            return submit_ok(ticket_id=ticket_id, screenshot=post_shot)
+        except Exception as exc:  # noqa: BLE001
+            shot = screenshot(page, entry_id, tag, "error")
+            return fail(str(exc), screenshot=shot)
+        finally:
+            context.close()

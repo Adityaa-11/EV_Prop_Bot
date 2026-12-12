@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -23,6 +24,8 @@ from dfs_common import (
     stake_amount,
     submit_ok,
 )
+
+from slip_checks import check_slip, describe, visible_text_from_xml
 
 from dabble_android import (
     APPIUM_SERVER_URL,
@@ -259,6 +262,27 @@ def select_legs(driver: Any, legs: list[dict[str, Any]], *, verify_only: bool) -
     return errors
 
 
+CLEAR_LABELS = ("Clear all", "Remove all", "Clear")
+LEG_FAILURES = ("legs_not_on_slip", "slip_has_", "slip_not_found")
+
+
+def slip_check(driver: Any, entry: dict[str, Any]) -> dict[str, Any]:
+    """Read the screen and compare it with the entry. See slip_checks.check_slip."""
+    return check_slip(entry, visible_text_from_xml(_page_text(driver)), "dabble")
+
+
+def shadow_builds_slip() -> bool:
+    """Opt in to tapping the picks in shadow, so the slip text can be read.
+
+    Off by default: the plain shadow pass only searches for the players.
+    """
+    return os.getenv("DABBLE_SHADOW_BUILD_SLIP", "false").lower() in {"1", "true", "yes"}
+
+
+def clear_slip(driver: Any) -> bool:
+    return wait_click_text(driver, CLEAR_LABELS, timeout=2)
+
+
 def connect_driver() -> Any:
     try:
         from appium import webdriver
@@ -304,7 +328,7 @@ def main() -> int:
             extra = ":overlay_still_present" if overlay_detected(_page_text(driver)) else ""
             return fail(f"players_not_found{extra}:{','.join(missing)}", screenshot=shot)
 
-        if shadow:
+        if shadow and not shadow_builds_slip():
             return skip_shadow(shot)
 
         missing = select_legs(driver, legs, verify_only=False)
@@ -312,8 +336,25 @@ def main() -> int:
             shot = screenshot_driver(driver, entry_id, "missing")
             return fail(f"players_not_found:{','.join(missing)}", screenshot=shot)
 
+        check = slip_check(driver, entry)
+        if shadow:
+            # Picks are tapped so the slip can be read. No stake, no Submit.
+            shot = screenshot_driver(driver, entry_id, "slip")
+            cleared = clear_slip(driver)
+            note = describe(check, with_sample=True)
+            return skip_shadow(shot, note if cleared else f"slip_not_cleared {note}")
+        if check["reason"].startswith(LEG_FAILURES):
+            shot = screenshot_driver(driver, entry_id, "slip-check")
+            clear_slip(driver)
+            return fail(describe(check, with_sample=True), screenshot=shot)
+
         set_stake(driver, stake_amount(entry))
-        screenshot_driver(driver, entry_id, "pre-submit")
+        check = slip_check(driver, entry)
+        pre_shot = screenshot_driver(driver, entry_id, "pre-submit")
+        if not check["ok"]:
+            # Wrong picks, an unreadable payout or a payout below the priced one.
+            clear_slip(driver)
+            return fail(describe(check, with_sample=True), screenshot=pre_shot)
         click_submit(driver)
         post_shot = screenshot_driver(driver, entry_id, "post-submit")
         return submit_ok(
