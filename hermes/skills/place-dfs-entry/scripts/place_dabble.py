@@ -261,6 +261,7 @@ def set_stake(driver: Any, amount: float) -> None:
     from appium.webdriver.common.appiumby import AppiumBy
 
     stake_text = format_line(amount) if amount == int(amount) else f"{amount:g}"
+    ensure_dabble_front(driver)
     try:
         fields = driver.find_elements(AppiumBy.CLASS_NAME, "android.widget.EditText")
         for field in fields:
@@ -330,6 +331,7 @@ def shadow_builds_slip() -> bool:
 
 
 def clear_slip(driver: Any) -> bool:
+    ensure_dabble_front(driver)
     return wait_click_text(driver, CLEAR_LABELS, timeout=2)
 
 
