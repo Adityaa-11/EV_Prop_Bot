@@ -204,6 +204,9 @@ def appium_options() -> dict[str, Any]:
         "autoGrantPermissions": True,
         "newCommandTimeout": 120,
         "dontStopAppOnReset": True,
+        # ColorOS blocks adb from writing hidden API policy. Skip that step
+        # so the session can still start on this OPPO.
+        "ignoreHiddenApiPolicyError": True,
     }
     udid = os.getenv("ANDROID_UDID")
     if udid:

@@ -12,12 +12,23 @@ sys.path.insert(0, str(SCRIPTS))
 from dabble_android import (  # noqa: E402
     DISMISS_LABELS,
     OVERLAY_ONLY_DISMISS_LABELS,
+    appium_options,
     build_shadow_entry,
     dabble_side_label,
     overlay_detected,
     parse_android_release,
 )
 from run_executor import placer_script  # noqa: E402
+
+
+class AppiumOptionsTests(unittest.TestCase):
+    def test_session_starts_when_the_phone_blocks_hidden_api_policy(self):
+        # OPPO ColorOS refuses the hidden API policy write that UiAutomator2
+        # does at startup. Without this flag the Appium session never opens.
+        options = appium_options()
+        self.assertIs(options["ignoreHiddenApiPolicyError"], True)
+        self.assertEqual(options["automationName"], "UiAutomator2")
+        self.assertIs(options["noReset"], True)
 
 
 class PlacerRoutingTests(unittest.TestCase):
