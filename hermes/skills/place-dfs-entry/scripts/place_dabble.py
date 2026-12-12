@@ -46,6 +46,50 @@ from dabble_android import (
 )
 
 
+RUN_TIMEOUT_SECONDS = float(os.getenv("DABBLE_RUN_TIMEOUT_SECONDS", "120"))
+_run_deadline: float | None = None
+
+
+def start_run_clock(seconds: float = RUN_TIMEOUT_SECONDS) -> None:
+    """Fail the whole run after `seconds` instead of hanging on a stuck screen."""
+    global _run_deadline
+    _run_deadline = time.time() + seconds
+
+
+def check_run_clock() -> None:
+    if _run_deadline is not None and time.time() > _run_deadline:
+        raise RuntimeError("dabble_run_timeout")
+
+
+def current_package(driver: Any) -> str:
+    try:
+        return str(driver.current_package or "")
+    except Exception:
+        return ""
+
+
+def dabble_in_front(driver: Any) -> bool:
+    return current_package(driver) == DABBLE_PACKAGE
+
+
+def ensure_dabble_front(driver: Any) -> None:
+    """Bring Dabble back if the phone switched apps (ColorOS battery screen, a
+    system dialog). Raise rather than tap anything outside Dabble."""
+    check_run_clock()
+    if dabble_in_front(driver):
+        return
+    _press_back(driver)
+    if dabble_in_front(driver):
+        return
+    try:
+        driver.activate_app(DABBLE_PACKAGE)
+        time.sleep(2.0)
+    except Exception:
+        pass
+    if not dabble_in_front(driver):
+        raise RuntimeError(f"dabble_not_in_foreground:{current_package(driver) or 'unknown'}")
+
+
 def screenshot_driver(driver: Any, entry_id: str, suffix: str) -> Path:
     path = artifacts_dir() / f"{entry_id}-dabble-{suffix}.png"
     driver.get_screenshot_as_file(str(path))
@@ -134,6 +178,8 @@ def dismiss_noise(driver: Any) -> None:
     """Clear referral, rating, permission, and what's-new sheets. Never taps Submit."""
     backed = False
     for _ in range(6):
+        # Never let "Allow" or "Close" land on a system dialog or another app.
+        ensure_dabble_front(driver)
         clicked = False
         if wait_click_text(driver, DISMISS_LABELS, timeout=1.2):
             clicked = True
@@ -167,6 +213,7 @@ def open_search(driver: Any) -> None:
     from appium.webdriver.common.appiumby import AppiumBy
 
     dismiss_noise(driver)
+    ensure_dabble_front(driver)
     if not wait_click_text(driver, SEARCH_LABELS, timeout=3):
         for description in SEARCH_DESCRIPTIONS:
             if _click_description(driver, description):
@@ -230,6 +277,7 @@ def set_stake(driver: Any, amount: float) -> None:
 
 
 def click_submit(driver: Any) -> None:
+    ensure_dabble_front(driver)
     if not wait_click_text(driver, SUBMIT_LABELS, timeout=6):
         raise RuntimeError("submit_button_not_found")
 
@@ -250,6 +298,7 @@ def select_legs(driver: Any, legs: list[dict[str, Any]], *, verify_only: bool) -
         if index == 0:
             open_search(driver)
         dismiss_noise(driver)
+        ensure_dabble_front(driver)
         type_search(driver, player)
         source = find_player_source(driver, player, line, leg.get("stat_type"))
         if source is None:
@@ -257,6 +306,7 @@ def select_legs(driver: Any, legs: list[dict[str, Any]], *, verify_only: bool) -
             continue
         if verify_only:
             continue
+        ensure_dabble_front(driver)
         if not tap_side(driver, side):
             errors.append(f"{player}:{dabble_side_label(leg.get('side', ''))}")
     return errors
@@ -311,6 +361,7 @@ def main() -> int:
         return fail("android_hardware_gate:" + ",".join(gate.get("errors") or ["unknown"]))
 
     driver = None
+    start_run_clock()
     try:
         driver = connect_driver()
         driver.activate_app(DABBLE_PACKAGE)
